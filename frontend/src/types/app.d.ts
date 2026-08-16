@@ -32,6 +32,7 @@ export namespace appType {
         InsertTail: boolean
         MimeMap: { [key: string]: MimeMap }
         Rule: string
+        TorrentTrackers: string
     }
 
     interface MediaInfo {
