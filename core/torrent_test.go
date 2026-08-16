@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/base32"
 	"encoding/hex"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -110,5 +111,51 @@ func TestTorrentManagerAddDedupAndCancel(t *testing.T) {
 	}
 	if m.findByInfoHash("0000000000000000000000000000000000000001") != nil {
 		t.Fatal("取消后任务应出表")
+	}
+}
+
+func TestTorrentManagerStateGating(t *testing.T) {
+	globalConfig = &Config{SaveDirectory: t.TempDir(), TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "") // stdout；cancel 拒绝分支经 Esg 记日志，nil 会 panic
+	}
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return t.TempDir() }
+	defer func() { torrentPersistDir = oldDir }()
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+
+	id, _ := m.add("magnet:?xt=urn:btih:0000000000000000000000000000000000000002&dn=gate", "")
+	if err := m.pause(id); err == nil {
+		t.Fatal("metadata 阶段 pause 应被拒绝")
+	}
+	if err := m.resume(id); err == nil {
+		t.Fatal("metadata 阶段 resume 应被拒绝")
+	}
+	if _, err := m.files(id); err == nil {
+		t.Fatal("metadata 阶段 files 应被拒绝（t.Files() 会 panic）")
+	}
+	if err := m.selectFiles(id, []int{0}); err == nil {
+		t.Fatal("metadata 阶段 selectFiles 应被拒绝")
+	}
+	if views := m.list(); len(views) != 1 || views[0].Status != TorrentStatusMetadata || views[0].Progress != 0 {
+		t.Fatalf("list 视图不符: %+v", views)
+	}
+	// removeData 防护：metadata 阶段任务 Name 为任意 dn=，即使 SaveDirectory 下恰有
+	// 同名子目录（模拟恶意网页链式 add+cancel），也绝不能删（error 超时任务同被允许清单拦截）
+	sentinelDir := filepath.Join(globalConfig.SaveDirectory, "gate")
+	if err := os.MkdirAll(sentinelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinelFile := filepath.Join(sentinelDir, "keep.txt")
+	if err := os.WriteFile(sentinelFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.cancel(id, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sentinelFile); err != nil {
+		t.Fatal("metadata 阶段 removeData 不应删除 dn= 同名目录")
 	}
 }

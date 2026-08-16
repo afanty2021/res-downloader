@@ -284,6 +284,7 @@ func (m *TorrentManager) add(uri, filePath string) (string, error) {
 }
 
 func (m *TorrentManager) waitMetadata(ctx context.Context, task *TorrentTask, t *torrent.Torrent) {
+	defer task.cancelMeta() // GotInfo/超时正常结束时释放 ctx（cancel 幂等，迟到调用无害；不改取消语义）
 	select {
 	case <-t.GotInfo():
 		dir := torrentPersistDir()
@@ -388,7 +389,45 @@ func (task *TorrentTask) stateLocked() torrentState {
 	}
 }
 
-// cancel 本任务实现最小版（removeData 分支在 Task 6 扩展）
+func (m *TorrentManager) pause(id string) error {
+	v, ok := m.tasks.Load(id)
+	if !ok {
+		return errors.New("任务不存在")
+	}
+	task := v.(*TorrentTask)
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.Status != TorrentStatusDownloading || task.t == nil {
+		return errors.New("当前状态不支持暂停")
+	}
+	task.t.DisallowDataDownload()
+	task.Status = TorrentStatusPaused
+	if err := saveTorrentState(torrentPersistDir(), task.stateLocked()); err != nil {
+		// 不落盘则"paused 恢复"整套机制失效（spec §5.2 要求每次状态变更时更新）
+		globalLogger.Esg(err, "save torrent state on pause")
+	}
+	return nil
+}
+
+func (m *TorrentManager) resume(id string) error {
+	v, ok := m.tasks.Load(id)
+	if !ok {
+		return errors.New("任务不存在")
+	}
+	task := v.(*TorrentTask)
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.Status != TorrentStatusPaused || task.t == nil {
+		return errors.New("当前状态不支持恢复")
+	}
+	task.t.AllowDataDownload()
+	task.Status = TorrentStatusDownloading
+	if err := saveTorrentState(torrentPersistDir(), task.stateLocked()); err != nil {
+		globalLogger.Esg(err, "save torrent state on resume")
+	}
+	return nil
+}
+
 func (m *TorrentManager) cancel(id string, removeData bool) error {
 	v, ok := m.tasks.LoadAndDelete(id)
 	if !ok {
@@ -397,21 +436,165 @@ func (m *TorrentManager) cancel(id string, removeData bool) error {
 	task := v.(*TorrentTask)
 	task.cancelMeta()
 	task.mu.Lock()
+	name := task.Name
+	baseDir := task.BaseDir
+	status := task.Status
 	if task.t != nil {
 		task.t.Drop()
 		task.t = nil
 	}
 	task.mu.Unlock()
 	deleteTorrentState(torrentPersistDir(), task.InfoHash)
+	if removeData {
+		// 允许清单：仅"磁盘上确实拥有数据"的状态（downloading/paused/done，Name 已是 info 名）可删。
+		// metadata 与 error（元数据超时）阶段的任务磁盘上无任何数据，且 Name 是任意 dn= 文本——
+		// safeJoin 只拦穿越不拦普通相对名，而本仓库 /api/* 对 CORS 全开（middleware.go），
+		// 恶意网页可链式 add + 等待 5 分钟超时 + cancel(removeData) 点名删除 SaveDirectory 下的
+		// 任意同名子目录。用允许清单而非黑名单，防止再漏终态。
+		if status != TorrentStatusDownloading && status != TorrentStatusPaused && status != TorrentStatusDone {
+			globalLogger.Esg(errors.New("task owns no data on disk"), "skip removeData: 磁盘上无该任务数据")
+			return nil
+		}
+		if target, ok := safeJoin(baseDir, name); ok {
+			_ = os.RemoveAll(target) // NewFile 布局下单/多文件统一在 <BaseDir>/<Name>/
+		} else {
+			globalLogger.Esg(fmt.Errorf("base=%q name=%q", baseDir, name), "skip removeData: 不安全的路径")
+		}
+	}
 	return nil
 }
 
-// progressLoop / list 等在 Task 6 实现——本任务先放空壳让编译通过
-func (m *TorrentManager) progressLoop() {}
+func (m *TorrentManager) files(id string) ([]TorrentFileInfo, error) {
+	v, ok := m.tasks.Load(id)
+	if !ok {
+		return nil, errors.New("任务不存在")
+	}
+	task := v.(*TorrentTask)
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.t == nil || (task.Status != TorrentStatusDownloading && task.Status != TorrentStatusPaused) {
+		return nil, errors.New("元数据未就绪") // t.Files() 在 info 前会 panic，必须门控
+	}
+	selected := map[int]bool{}
+	for _, i := range task.Selected {
+		selected[i] = true
+	}
+	out := make([]TorrentFileInfo, 0)
+	for i, f := range task.t.Files() {
+		out = append(out, TorrentFileInfo{
+			Index: i, Path: f.Path(), Size: f.Length(),
+			Selected: task.Selected == nil || selected[i],
+		})
+	}
+	return out, nil
+}
+
+func (m *TorrentManager) selectFiles(id string, indexes []int) error {
+	v, ok := m.tasks.Load(id)
+	if !ok {
+		return errors.New("任务不存在")
+	}
+	task := v.(*TorrentTask)
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.t == nil || (task.Status != TorrentStatusDownloading && task.Status != TorrentStatusPaused) {
+		return errors.New("元数据未就绪")
+	}
+	want := map[int]bool{}
+	for _, i := range indexes {
+		want[i] = true
+	}
+	for i, f := range task.t.Files() {
+		if want[i] {
+			f.SetPriority(torrent.PiecePriorityNormal)
+		} else {
+			f.SetPriority(torrent.PiecePriorityNone)
+		}
+	}
+	task.Selected = indexes
+	if err := saveTorrentState(torrentPersistDir(), task.stateLocked()); err != nil { // 已持锁，用 stateLocked
+		globalLogger.Esg(err, "save torrent state on selectFiles")
+	}
+	return nil
+}
+
+func (m *TorrentManager) list() []TorrentTaskView {
+	out := make([]TorrentTaskView, 0)
+	m.tasks.Range(func(_, v any) bool {
+		task := v.(*TorrentTask)
+		task.mu.Lock()
+		out = append(out, task.snapshotLocked())
+		task.mu.Unlock()
+		return true
+	})
+	return out
+}
+
+// progressLoop 每秒汇总活跃任务进度并推送；终态任务不轮询（防 Drop 后使用）
+func (m *TorrentManager) progressLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.quit:
+			return
+		case <-ticker.C:
+			m.tasks.Range(func(_, v any) bool {
+				task := v.(*TorrentTask)
+				task.mu.Lock()
+				if task.t == nil {
+					task.mu.Unlock() // 终态快照已随终态事件发出
+					return true
+				}
+				completed := task.t.BytesCompleted()
+				total := task.t.Length()
+				delta := completed - task.lastBytes
+				if delta < 0 {
+					delta = 0 // piece 校验重算可能回退
+				}
+				task.lastBytes = completed
+				task.speed = delta
+
+				if task.Status == TorrentStatusDownloading && total > 0 && completed >= total && task.t.Complete().Bool() {
+					task.Status = TorrentStatusDone
+					task.speed = 0
+					dir := torrentPersistDir()
+					if err := saveTorrentState(dir, task.stateLocked()); err != nil { // 已持锁，用 stateLocked
+						globalLogger.Esg(err, "save torrent state on done")
+					}
+					task.finalView = task.snapshotLocked() // 缓存终态视图：t=nil 后 list 仍返回 100% 而非清零
+					task.hasFinal = true
+					view := task.finalView
+					task.t.Drop() // 停止做种，数据保留磁盘
+					task.t = nil
+					task.mu.Unlock()
+					httpServerOnce.send(torrentProgressEvent, view)
+					return true
+				}
+				view := task.snapshotLocked()
+				task.mu.Unlock()
+				httpServerOnce.send(torrentProgressEvent, view)
+				return true
+			})
+		}
+	}
+}
 
 func (m *TorrentManager) close() {
+	close(m.quit)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.tasks.Range(func(_, v any) bool {
+		task := v.(*TorrentTask)
+		task.cancelMeta()
+		task.mu.Lock()
+		if task.t != nil {
+			task.t.Drop()
+			task.t = nil
+		}
+		task.mu.Unlock()
+		return true
+	})
 	if m.client != nil {
 		_ = m.client.Close()
 		m.client = nil
