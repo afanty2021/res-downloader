@@ -30,14 +30,15 @@ type App struct {
 }
 
 var (
-	appOnce        *App
-	globalConfig   *Config
-	globalLogger   *Logger
-	resourceOnce   *Resource
-	systemOnce     *SystemSetup
-	proxyOnce      *Proxy
-	httpServerOnce *HttpServer
-	ruleOnce       *RuleSet
+	appOnce            *App
+	globalConfig       *Config
+	globalLogger       *Logger
+	resourceOnce       *Resource
+	systemOnce         *SystemSetup
+	proxyOnce          *Proxy
+	httpServerOnce     *HttpServer
+	ruleOnce           *RuleSet
+	torrentManagerOnce *TorrentManager
 )
 
 func GetApp(assets embed.FS, wjs string) *App {

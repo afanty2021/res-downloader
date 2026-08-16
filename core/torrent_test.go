@@ -1,6 +1,8 @@
 package core
 
 import (
+	"encoding/base32"
+	"encoding/hex"
 	"path/filepath"
 	"testing"
 )
@@ -60,5 +62,53 @@ func TestTorrentStateRoundTrip(t *testing.T) {
 	}
 	if len(scanTorrentStates(dir)) != 0 {
 		t.Fatal("删除后扫描应为空")
+	}
+}
+
+func TestTorrentManagerAddDedupAndCancel(t *testing.T) {
+	globalConfig = &Config{SaveDirectory: t.TempDir(), TorrentTrackers: ""}
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return t.TempDir() }
+	defer func() { torrentPersistDir = oldDir }()
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+
+	uri := "magnet:?xt=urn:btih:0000000000000000000000000000000000000001&dn=test"
+	id1, err := m.add(uri, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := m.findByInfoHash("0000000000000000000000000000000000000001"); task == nil || task.Status != TorrentStatusMetadata {
+		t.Fatal("添加后任务应处于 metadata 状态")
+	}
+
+	id2, _ := m.add(uri, "")
+	if id1 != id2 {
+		t.Fatalf("重复添加应幂等返回同一 Id: %s vs %s", id1, id2)
+	}
+
+	// base32 编码的同一 infohash 应命中同一条任务（HexString 归一化去重）
+	ihBytes, _ := hex.DecodeString("0000000000000000000000000000000000000001")
+	id3, _ := m.add("magnet:?xt=urn:btih:"+base32.StdEncoding.EncodeToString(ihBytes), "")
+	if id3 != id1 {
+		t.Fatalf("base32 btih 应归一为同一任务: %s vs %s", id3, id1)
+	}
+
+	if _, err := m.add("not-a-magnet", ""); err == nil {
+		t.Fatal("非法磁力应报错")
+	}
+	if _, err := m.add("", ""); err == nil {
+		t.Fatal("空入参应报错")
+	}
+	if _, err := m.add("", "/nonexistent/x.torrent"); err == nil {
+		t.Fatal("不存在的种子文件应报错")
+	}
+
+	if err := m.cancel(id1, false); err != nil {
+		t.Fatal(err)
+	}
+	if m.findByInfoHash("0000000000000000000000000000000000000001") != nil {
+		t.Fatal("取消后任务应出表")
 	}
 }

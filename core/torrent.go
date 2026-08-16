@@ -1,8 +1,21 @@
 package core
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
+	"github.com/matoous/go-nanoid/v2"
 )
 
 // 磁力任务状态常量（Task 5 的 TorrentManager 消费；按计划提前落地以支撑 Task 4 测试）
@@ -43,4 +56,368 @@ func parseTrackerList(text string) [][]string {
 		out = append(out, []string{line})
 	}
 	return out
+}
+
+const (
+	torrentMetadataTimeout = 5 * time.Minute
+	torrentProgressEvent   = "torrentProgress"
+	torrentMetadataEvent   = "torrentMetadata"
+)
+
+// torrentManagerOnce 的 var 声明加进 app.go 的 var 块（与 appOnce/resourceOnce/httpServerOnce
+// 等其他单例变量并列，仓库惯例——它们都在 app.go 声明、各自文件里 init）；
+// initTorrentManager / newTorrentManager 放 torrent.go，风格同 resource.go 的 nil 检查赋值（不用 sync.Once）
+type TorrentManager struct {
+	client   *torrent.Client
+	tasks    sync.Map                            // Id -> *TorrentTask
+	storages map[string]storage.ClientImplCloser // 按 BaseDir 缓存共享存储，防同目录 piece-completion 锁竞争
+	mu       sync.Mutex                          // 保护 storages 与 client 懒初始化（并发首次 add 会竞写 client）
+	quit     chan struct{}
+}
+
+type TorrentTask struct {
+	mu         sync.Mutex // 元数据 goroutine、进度 ticker、API handler 三方并发读写
+	Id         string
+	Uri        string // magnet 原文；add 即持久化，metadata 阶段重启恢复用
+	InfoHash   string // HexString() 归一化 40 位小写 hex
+	Name       string // 元数据前取 dn=；GotInfo 后改取 t.Name()（info 名）
+	Status     string
+	BaseDir    string // 添加时刻的 SaveDirectory
+	SavePath   string // GotInfo 后 = Join(BaseDir, Name)
+	Message    string
+	Selected   []int            // nil = 全部
+	t          *torrent.Torrent // 终态后置 nil，杜绝 Drop 后使用
+	cancelMeta context.CancelFunc
+	lastBytes  int64
+	speed      int64
+	hasFinal   bool // done 终态视图已缓存：t=nil 后 list/刷新页面仍显示 100% 而非清零
+	finalView  TorrentTaskView
+}
+
+type TorrentTaskView struct {
+	Id            string `json:"Id"`
+	Name          string `json:"Name"`
+	Status        string `json:"Status"`
+	Progress      int    `json:"Progress"`
+	TotalSize     int64  `json:"TotalSize"`
+	CompletedSize int64  `json:"CompletedSize"`
+	Speed         int64  `json:"Speed"`
+	Peers         int    `json:"Peers"`
+	SavePath      string `json:"SavePath"`
+	Message       string `json:"Message"`
+}
+
+type TorrentFileInfo struct {
+	Index    int    `json:"Index"`
+	Path     string `json:"Path"`
+	Size     int64  `json:"Size"`
+	Selected bool   `json:"Selected"`
+}
+
+func initTorrentManager() *TorrentManager {
+	if torrentManagerOnce == nil {
+		torrentManagerOnce = newTorrentManager()
+		go torrentManagerOnce.progressLoop() // Task 6 实现
+	}
+	return torrentManagerOnce
+}
+
+// initTorrentManagerForTest 供测试构造隔离实例（不污染全局单例）
+func initTorrentManagerForTest() *TorrentManager {
+	return newTorrentManager()
+}
+
+func newTorrentManager() *TorrentManager {
+	return &TorrentManager{
+		storages: map[string]storage.ClientImplCloser{},
+		quit:     make(chan struct{}),
+	}
+}
+
+func (m *TorrentManager) ensureClient() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.client != nil {
+		return nil
+	}
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.Seed = false
+	// DefaultStorage 为 nil 时 NewClient 会 storage.NewFile(cfg.DataDir) 兜底（DataDir 缺省 ""），
+	// 在进程 CWD 落一个 .torrent.db；每个 AddTorrentOpt 均显式传 Storage，兜底存储不会真正使用，
+	// 此处只为把该文件挪进下载目录（add 调用本函数前已校验 SaveDirectory 非空）
+	cfg.DataDir = globalConfig.SaveDirectory
+	if globalConfig.UpstreamProxy != "" {
+		if u, err := url.Parse(globalConfig.UpstreamProxy); err == nil {
+			cfg.HTTPProxy = http.ProxyURL(u) // 函数类型，不能直接赋 *url.URL
+		}
+	}
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		return err
+	}
+	m.client = cl
+	return nil
+}
+
+func (m *TorrentManager) storageFor(dir string) (storage.ClientImpl, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.storages[dir]; ok {
+		return s, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	s := storage.NewFile(dir) // 单/多文件数据均在 <dir>/<torrentName>/ 下
+	m.storages[dir] = s
+	return s, nil
+}
+
+func (m *TorrentManager) findByInfoHash(ih string) *TorrentTask {
+	var found *TorrentTask
+	m.tasks.Range(func(_, v any) bool {
+		if task := v.(*TorrentTask); task.InfoHash == ih {
+			found = task
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (m *TorrentManager) add(uri, filePath string) (string, error) {
+	var (
+		infoHash       metainfo.Hash
+		sourceTrackers [][]string
+		displayName    string
+		infoBytes      []byte
+	)
+
+	switch {
+	case uri != "":
+		mag, err := metainfo.ParseMagnetUri(uri)
+		if err != nil {
+			return "", fmt.Errorf("磁力链接不合法: %v", err)
+		}
+		infoHash = mag.InfoHash
+		if len(mag.Trackers) > 0 {
+			sourceTrackers = append(sourceTrackers, mag.Trackers)
+		}
+		displayName = mag.DisplayName
+	case filePath != "":
+		mi, err := metainfo.LoadFromFile(filePath) // 路径版；Load 接 io.Reader
+		if err != nil {
+			return "", fmt.Errorf("读取种子文件失败: %v", err)
+		}
+		infoHash = mi.HashInfoBytes() // .torrent 任务取 InfoHash，防 AddTorrentOpt 缺省 panic
+		infoBytes = []byte(mi.InfoBytes)
+		sourceTrackers = append(sourceTrackers, [][]string(mi.AnnounceList)...)
+		if mi.Announce != "" {
+			sourceTrackers = append(sourceTrackers, []string{mi.Announce})
+		}
+	default:
+		return "", errors.New("uri 与 filePath 不能同时为空")
+	}
+
+	ihKey := infoHash.HexString() // base32 btih 亦归一为 40 位小写 hex
+	if old := m.findByInfoHash(ihKey); old != nil {
+		return old.Id, nil // 幂等
+	}
+
+	baseDir := globalConfig.SaveDirectory
+	if baseDir == "" {
+		return "", errors.New("请先在设置中配置下载目录")
+	}
+	if err := m.ensureClient(); err != nil {
+		return "", fmt.Errorf("创建下载客户端失败: %v", err)
+	}
+	st, err := m.storageFor(baseDir)
+	if err != nil {
+		return "", err
+	}
+
+	opts := torrent.AddTorrentOpts{ // 该结构体无 Trackers/DisplayName 字段
+		InfoHash: infoHash, // metainfo.Hash 是 infohash.T 的类型别名，直接赋值
+		Storage:  st,
+	}
+	if infoBytes != nil {
+		opts.InfoBytes = infoBytes
+	}
+	// AddTorrentOpt 实际签名返回 (t *Torrent, new bool) 两个值、无 error（v1.61.0，勿写三返回值）
+	t, isNew := m.client.AddTorrentOpt(opts)
+	if !isNew {
+		// 合并入 client 内既有 torrent：加固 findByInfoHash 的 check-then-act 并发窗口
+		if old := m.findByInfoHash(ihKey); old != nil {
+			return old.Id, nil
+		}
+	}
+
+	id, _ := gonanoid.New()
+	task := &TorrentTask{
+		Id:       id,
+		Uri:      uri,
+		InfoHash: ihKey,
+		Name:     displayName,
+		Status:   TorrentStatusMetadata,
+		BaseDir:  baseDir,
+		t:        t,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	task.cancelMeta = cancel
+	m.tasks.Store(id, task)
+
+	// tracker：add 后、等 GotInfo 前立即加——元数据阶段就要靠 tracker 找 peer（BEP 9）
+	allTrackers := append(sourceTrackers, parseTrackerList(globalConfig.TorrentTrackers)...)
+	if len(allTrackers) > 0 {
+		t.AddTrackers(allTrackers)
+	}
+	if displayName != "" {
+		t.SetDisplayName(displayName) // 仅 info 不可用时生效，GotInfo 后以 t.Name() 为准
+	}
+
+	if err := saveTorrentState(torrentPersistDir(), task.state()); err != nil { // add 即持久化（metadata 阶段可恢复）
+		globalLogger.Esg(err, "save torrent state on add")
+	}
+
+	go m.waitMetadata(ctx, task, t) // t 作参数传入，避免不持锁读 task.t 的数据竞态
+	return id, nil
+}
+
+func (m *TorrentManager) waitMetadata(ctx context.Context, task *TorrentTask, t *torrent.Torrent) {
+	select {
+	case <-t.GotInfo():
+		dir := torrentPersistDir()
+		task.mu.Lock()
+		if task.t == nil || task.Status == TorrentStatusDone || task.Status == TorrentStatusError {
+			task.mu.Unlock()
+			return // 已取消，避免与 cancel 的 Drop 竞写
+		}
+		task.Name = task.t.Name() // info 名，不用 dn=：磁盘目录用 BestName，沿用 dn= 会指向错误路径
+		task.SavePath = filepath.Join(task.BaseDir, task.Name)
+		task.Status = TorrentStatusDownloading
+		task.t.DownloadAll()    // 默认全选，用户可在弹窗改选（paused 恢复必经 .torrent 路径，不在此处理）
+		mi := task.t.Metainfo() // 值类型
+		payload := m.metadataPayloadLocked(task)
+		// 持久化必须在锁内完成：否则 cancel 可在解锁后的写入窗口删完持久化又被写回，
+		// 被取消的任务重启后复活重下
+		if err := writeTorrentFile(dir, task.InfoHash, mi); err != nil {
+			globalLogger.Esg(err, "write torrent file")
+		}
+		if err := saveTorrentState(dir, task.stateLocked()); err != nil {
+			globalLogger.Esg(err, "save torrent state on gotinfo")
+		}
+		task.mu.Unlock()
+		httpServerOnce.send(torrentMetadataEvent, payload)
+	case <-ctx.Done():
+		return
+	case <-time.After(torrentMetadataTimeout):
+		task.mu.Lock()
+		if task.t == nil {
+			task.mu.Unlock()
+			return // 已被 cancel
+		}
+		task.t.Drop() // 超时也要释放连接（停止 DHT/Tracker announce）
+		task.t = nil
+		task.Status = TorrentStatusError
+		task.Message = "获取元数据超时"
+		task.mu.Unlock()
+		deleteTorrentState(torrentPersistDir(), task.InfoHash)
+		m.emitTask(task)
+	}
+}
+
+// metadataPayloadLocked 构造 torrentMetadata 事件（调用方已持 task.mu 且 t != nil）
+func (m *TorrentManager) metadataPayloadLocked(task *TorrentTask) map[string]any {
+	files := make([]TorrentFileInfo, 0)
+	selected := map[int]bool{}
+	if task.Selected != nil {
+		for _, i := range task.Selected {
+			selected[i] = true
+		}
+	}
+	for i, f := range task.t.Files() {
+		files = append(files, TorrentFileInfo{
+			Index: i, Path: f.Path(), Size: f.Length(),
+			Selected: task.Selected == nil || selected[i],
+		})
+	}
+	return map[string]any{
+		"Id": task.Id, "Name": task.Name,
+		"TotalSize": task.t.Length(), "Files": files,
+	}
+}
+
+func (m *TorrentManager) emitTask(task *TorrentTask) {
+	task.mu.Lock()
+	view := task.snapshotLocked()
+	task.mu.Unlock()
+	httpServerOnce.send(torrentProgressEvent, view)
+}
+
+// snapshotLocked 生成进度视图；调用方必须已持 task.mu
+func (task *TorrentTask) snapshotLocked() TorrentTaskView {
+	if task.t == nil && task.hasFinal {
+		return task.finalView // done 终态缓存，防 Drop 后 TotalSize/Progress 清零
+	}
+	view := TorrentTaskView{
+		Id: task.Id, Name: task.Name, Status: task.Status,
+		SavePath: task.SavePath, Message: task.Message, Speed: task.speed,
+	}
+	if task.t != nil {
+		view.CompletedSize = task.t.BytesCompleted()
+		view.TotalSize = task.t.Length()
+		view.Peers = task.t.Stats().ActivePeers
+		if view.TotalSize > 0 {
+			view.Progress = int(view.CompletedSize * 100 / view.TotalSize)
+		} // TotalSize==0（metadata 阶段）Progress 保持 0，防除零
+	}
+	return view
+}
+
+func (task *TorrentTask) state() torrentState {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	return task.stateLocked()
+}
+
+// stateLocked 调用方必须已持 task.mu（Mutex 不可重入，锁内调用 state() 会死锁）
+func (task *TorrentTask) stateLocked() torrentState {
+	return torrentState{
+		Id: task.Id, Uri: task.Uri, InfoHash: task.InfoHash, Name: task.Name,
+		Status: task.Status, Selected: task.Selected, SavePath: task.SavePath, BaseDir: task.BaseDir,
+	}
+}
+
+// cancel 本任务实现最小版（removeData 分支在 Task 6 扩展）
+func (m *TorrentManager) cancel(id string, removeData bool) error {
+	v, ok := m.tasks.LoadAndDelete(id)
+	if !ok {
+		return errors.New("任务不存在")
+	}
+	task := v.(*TorrentTask)
+	task.cancelMeta()
+	task.mu.Lock()
+	if task.t != nil {
+		task.t.Drop()
+		task.t = nil
+	}
+	task.mu.Unlock()
+	deleteTorrentState(torrentPersistDir(), task.InfoHash)
+	return nil
+}
+
+// progressLoop / list 等在 Task 6 实现——本任务先放空壳让编译通过
+func (m *TorrentManager) progressLoop() {}
+
+func (m *TorrentManager) close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.client != nil {
+		_ = m.client.Close()
+		m.client = nil
+	}
+	for dir, s := range m.storages {
+		_ = s.Close()
+		delete(m.storages, dir)
+	}
 }
