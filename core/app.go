@@ -143,7 +143,7 @@ func (a *App) OnExit() {
 func (a *App) installCert() (string, error) {
 	out, err := systemOnce.installCert()
 	if err != nil {
-		globalLogger.Esg(err, out)
+		globalLogger.Esg(err, "%s", out)
 		return out, err
 	} else {
 		if err := a.lock(); err != nil {
