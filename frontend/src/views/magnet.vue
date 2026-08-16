@@ -85,9 +85,6 @@ const upsertTask = (view: appType.TorrentTaskView) => {
 }
 
 const onProgress = (data: appType.TorrentTaskView) => {
-  if (data.Status === "error" || data.Status === "done") {
-    // 终态事件：error 移除行外的展示保留消息；done 保留终态行
-  }
   upsertTask(data)
 }
 

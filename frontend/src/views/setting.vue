@@ -213,6 +213,22 @@
               {{ t("setting.domain_rule_tip") }}
             </NTooltip>
           </NFormItem>
+          <NFormItem :label="t('setting.torrentTrackers')" path="TorrentTrackers">
+            <NInput
+                v-model:value="formValue.TorrentTrackers"
+                type="textarea"
+                rows="6"
+                :placeholder="t('setting.torrentTrackersTip')"
+            />
+            <NTooltip trigger="hover">
+              <template #trigger>
+                <NIcon size="18" class="ml-1 text-gray-500">
+                  <HelpCircleOutline/>
+                </NIcon>
+              </template>
+              {{ t("setting.torrentTrackersTip") }}
+            </NTooltip>
+          </NFormItem>
           <NFormItem :label="t('setting.mime_map')" path="MimeMap">
             <NInput
                 v-model:value="MimeMap"
