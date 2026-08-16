@@ -64,6 +64,22 @@ func HandleApi(w http.ResponseWriter, r *http.Request) bool {
 			httpServerOnce.wxFileDecode(w, r)
 		case "/api/batch-export":
 			httpServerOnce.batchExport(w, r)
+		case "/api/torrent-add":
+			httpServerOnce.torrentAdd(w, r)
+		case "/api/open-torrent-file":
+			httpServerOnce.openTorrentFileDialog(w, r)
+		case "/api/torrent-list":
+			httpServerOnce.torrentList(w, r)
+		case "/api/torrent-pause":
+			httpServerOnce.torrentPause(w, r)
+		case "/api/torrent-resume":
+			httpServerOnce.torrentResume(w, r)
+		case "/api/torrent-cancel":
+			httpServerOnce.torrentCancel(w, r)
+		case "/api/torrent-files":
+			httpServerOnce.torrentFiles(w, r)
+		case "/api/torrent-select":
+			httpServerOnce.torrentSelect(w, r)
 		case "/api/cert":
 			httpServerOnce.downCert(w, r)
 		}
