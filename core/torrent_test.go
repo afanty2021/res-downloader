@@ -1,11 +1,15 @@
 package core
 
 import (
+	"crypto/sha1"
 	"encoding/base32"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 func TestSafeJoin(t *testing.T) {
@@ -157,5 +161,94 @@ func TestTorrentManagerStateGating(t *testing.T) {
 	}
 	if _, err := os.Stat(sentinelFile); err != nil {
 		t.Fatal("metadata 阶段 removeData 不应删除 dn= 同名目录")
+	}
+}
+
+func TestTorrentManagerRestore(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	globalConfig = &Config{SaveDirectory: t.TempDir(), TorrentTrackers: ""}
+
+	// 预置一份持久化状态（模拟上次运行残留）
+	st := torrentState{
+		Id: "old1", Uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000003&dn=restore",
+		InfoHash: "0000000000000000000000000000000000000003", Name: "restore",
+		Status: TorrentStatusDownloading, BaseDir: globalConfig.SaveDirectory,
+	}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.restore()
+
+	task := m.findByInfoHash("0000000000000000000000000000000000000003")
+	if task == nil {
+		t.Fatal("restore 后任务应入表")
+	}
+	task.mu.Lock()
+	status, ih := task.Status, task.InfoHash
+	task.mu.Unlock()
+	if status != TorrentStatusMetadata {
+		t.Fatalf("Uri-only 恢复应重新进入 metadata 等待, got %s", status)
+	}
+	if ih != "0000000000000000000000000000000000000003" || ih == "" {
+		t.Fatal("恢复路径 InfoHash 必非零且与持久化一致")
+	}
+}
+
+func TestTorrentManagerRestorePausedTorrentFile(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	saveDir := t.TempDir()
+	globalConfig = &Config{SaveDirectory: saveDir, TorrentTrackers: ""}
+
+	// 离线构造单文件最小种子：单 piece（sha1 已知），AddTorrentOpt 提供 InfoBytes 后 GotInfo 立即完成
+	piece := []byte("data")
+	pieceSha := sha1.Sum(piece)
+	info := metainfo.Info{
+		Name: "paused-file", Length: int64(len(piece)),
+		PieceLength: 16384, Pieces: pieceSha[:],
+	}
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoSha := sha1.Sum(infoBytes)
+	ihHex := metainfo.Hash(infoSha).HexString()
+
+	st := torrentState{
+		Id: "paused1", InfoHash: ihHex, Name: "paused-file",
+		Status: TorrentStatusPaused, Selected: []int{0},
+		BaseDir: saveDir, SavePath: filepath.Join(saveDir, "paused-file"),
+	}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTorrentFile(dataDir, ihHex, metainfo.MetaInfo{InfoBytes: infoBytes}); err != nil {
+		t.Fatal(err)
+	}
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.restore()
+
+	task := m.findByInfoHash(ihHex)
+	if task == nil {
+		t.Fatal("restore 后任务应入表")
+	}
+	task.mu.Lock()
+	status, name := task.Status, task.Name
+	task.mu.Unlock()
+	if status != TorrentStatusPaused {
+		t.Fatalf("paused 任务恢复后应仍 paused, got %s", status)
+	}
+	if name != "paused-file" {
+		t.Fatalf("恢复后 Name 应为 info 名, got %s", name)
 	}
 }

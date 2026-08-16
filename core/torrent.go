@@ -604,3 +604,109 @@ func (m *TorrentManager) close() {
 		delete(m.storages, dir)
 	}
 }
+
+// restore 启动时扫描持久化目录重建任务表：
+//   - 有配套 .torrent：AddTorrentOpt 恢复（磁盘已有数据自动按校验复用）
+//   - 仅有 Uri：重新走磁力添加流程
+func (m *TorrentManager) restore() {
+	dir := torrentPersistDir()
+	for _, st := range scanTorrentStates(dir) {
+		if _, exists := m.tasks.Load(st.Id); exists {
+			continue
+		}
+		var ih metainfo.Hash
+		if err := ih.FromHexString(st.InfoHash); err != nil {
+			globalLogger.Esg(err, "restore: 非法 infohash %s", st.InfoHash)
+			continue
+		}
+		if ih.IsZero() {
+			globalLogger.Esg(errors.New(st.InfoHash), "restore: 零 infohash 跳过（防 AddTorrentOpt panic）")
+			continue
+		}
+
+		mi, loadErr := metainfo.LoadFromFile(filepath.Join(dir, st.InfoHash+".torrent"))
+		if loadErr == nil {
+			// .torrent 完整恢复路径
+			baseDir := st.BaseDir
+			if baseDir == "" {
+				baseDir = globalConfig.SaveDirectory
+			}
+			if err := m.ensureClient(); err != nil {
+				// client 级失败会连累后续所有任务，中止整个循环（storageFor 的单目录失败只跳过当前任务）
+				globalLogger.Esg(err, "restore: 创建 client 失败")
+				return
+			}
+			store, err := m.storageFor(baseDir)
+			if err != nil {
+				globalLogger.Esg(err, "restore: 存储目录失败")
+				continue
+			}
+			// AddTorrentOpt 实际签名返回 (t, new) 两个值、无 error（v1.61.0，勿写三返回值）
+			t, _ := m.client.AddTorrentOpt(torrent.AddTorrentOpts{
+				InfoHash:  ih, // 必填
+				InfoBytes: []byte(mi.InfoBytes),
+				Storage:   store,
+			})
+			trackers := parseTrackerList(globalConfig.TorrentTrackers)
+			trackers = append(trackers, [][]string(mi.AnnounceList)...) // .torrent 自带 tracker 是磁力路径拿不到的新来源
+			if len(trackers) > 0 {
+				t.AddTrackers(trackers)
+			}
+			<-t.GotInfo() // InfoBytes 已提供，立即返回
+
+			task := &TorrentTask{
+				Id: st.Id, InfoHash: st.InfoHash, Selected: st.Selected,
+				Status: TorrentStatusDownloading, BaseDir: baseDir, t: t,
+			}
+			// ctx 本身不用（不启动 waitMetadata），但 cancelMeta 必须非 nil——close() 会无条件调用
+			_, cancel := context.WithCancel(context.Background())
+			task.cancelMeta = cancel
+			m.tasks.Store(st.Id, task)
+
+			task.mu.Lock()
+			task.Name = t.Name() // info 已可用，SetDisplayName 是 no-op
+			task.SavePath = filepath.Join(task.BaseDir, task.Name)
+			for i, f := range t.Files() {
+				if st.Selected == nil || containsInt(st.Selected, i) {
+					f.SetPriority(torrent.PiecePriorityNormal)
+				} else {
+					f.SetPriority(torrent.PiecePriorityNone)
+				}
+			}
+			if st.Status == TorrentStatusPaused {
+				t.DisallowDataDownload() // 先设优先级再 Disallow，保持 paused 语义
+				task.Status = TorrentStatusPaused
+			} else if st.Status == TorrentStatusDone {
+				task.Status = TorrentStatusDone
+				task.finalView = task.snapshotLocked() // 缓存终态视图（t=nil 后仍显示 100%）
+				task.hasFinal = true
+				view := task.finalView
+				t.Drop()
+				task.t = nil
+				task.mu.Unlock()
+				httpServerOnce.send(torrentProgressEvent, view)
+				continue
+			} else {
+				t.DownloadAll()
+			}
+			task.mu.Unlock()
+			continue
+		}
+		// 仅有 Uri（元数据未就绪即退出）：重新走磁力流程
+		if st.Uri != "" {
+			if _, err := m.add(st.Uri, ""); err != nil {
+				globalLogger.Esg(err, "restore: 重加磁力失败 %s", st.Uri)
+				deleteTorrentState(dir, st.InfoHash)
+			}
+		}
+	}
+}
+
+func containsInt(list []int, v int) bool {
+	for _, i := range list {
+		if i == v {
+			return true
+		}
+	}
+	return false
+}

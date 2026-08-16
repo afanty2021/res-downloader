@@ -130,9 +130,11 @@ ILKEQKmPPzKs7kp/7Nz+2cT3
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 	go httpServerOnce.run()
+	go initTorrentManager().restore() // ctx 已就绪，事件发送安全（不能放 GetApp：彼时 appOnce.ctx 为 nil，done 分支 EventsEmit(nil ctx) 会被 wails log.Fatalf 杀进程）
 }
 
 func (a *App) OnExit() {
+	initTorrentManager().close()
 	a.UnsetSystemProxy()
 	globalLogger.Close()
 	if appOnce.IsReset {
