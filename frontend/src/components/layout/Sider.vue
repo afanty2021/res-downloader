@@ -64,7 +64,8 @@ import {
   MoonOutline,
   SunnyOutline,
   LanguageSharp,
-  LogoGithub
+  LogoGithub,
+  MagnetOutline
 } from "@vicons/ionicons5"
 import {useIndexStore} from "@/stores"
 import Footer from "@/components/Footer.vue"
@@ -124,6 +125,11 @@ const menuOptions = ref([
     label: computed(() => t("menu.index")),
     key: 'index',
     icon: renderIcon(CloudOutline),
+  },
+  {
+    label: computed(() => t("menu.magnet")),
+    key: 'magnet',
+    icon: renderIcon(MagnetOutline),
   },
   {
     label: computed(() => t("menu.setting")),

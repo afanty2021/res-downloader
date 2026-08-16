@@ -26,7 +26,8 @@
     "setting": "Setting",
     "locale": "中文",
     "theme": "Theme",
-    "about": "About"
+    "about": "About",
+    "magnet": "Magnet"
   },
   "index": {
     "open_grab": "Start Grabbing",
@@ -128,7 +129,9 @@
     "port_format_error": "port format error",
     "host_format_error": "host format error",
     "basic_setting": "Basic Setting",
-    "advanced_setting": "Advanced Setting"
+    "advanced_setting": "Advanced Setting",
+    "torrentTrackers": "Tracker server list",
+    "torrentTrackersTip": "One per line. Improves magnet connectivity. Applies to new tasks"
   },
   "footer": {
     "title": "About Us",
@@ -140,5 +143,34 @@
     "source_code": "Source Code",
     "help": "Issues",
     "update_log": "Update Log"
+  },
+  "magnet": {
+    "placeholder": "Paste magnet link magnet:?xt=urn:btih:...",
+    "add": "Add",
+    "selectFile": "Select .torrent file",
+    "addSuccess": "Task added",
+    "colName": "Name",
+    "colSize": "Size",
+    "colProgress": "Progress",
+    "colSpeed": "Speed",
+    "colPeers": "Peers",
+    "colStatus": "Status",
+    "colAction": "Actions",
+    "statusMetadata": "Fetching metadata",
+    "statusDownloading": "Downloading",
+    "statusPaused": "Paused",
+    "statusDone": "Completed",
+    "statusError": "Error",
+    "pause": "Pause",
+    "resume": "Resume",
+    "cancel": "Cancel",
+    "cancelConfirm": "Cancel this task?",
+    "removeData": "Also delete downloaded data",
+    "files": "Files",
+    "openDir": "Open folder",
+    "filesModalTitle": "Select files to download",
+    "confirm": "OK",
+    "cancelBtn": "Cancel",
+    "noData": "No magnet tasks"
   }
 }

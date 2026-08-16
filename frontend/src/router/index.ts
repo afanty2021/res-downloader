@@ -14,6 +14,12 @@ const routes = [
         component: () => import("@/views/index.vue"),
       },
       {
+        path: "/magnet",
+        name: "magnet",
+        meta: {keepAlive: true},
+        component: () => import("@/views/magnet.vue"),
+      },
+      {
         path: "/setting",
         name: "setting",
         meta: {keepAlive: false},

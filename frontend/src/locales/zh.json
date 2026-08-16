@@ -26,7 +26,8 @@
     "setting": "系统设置",
     "locale": "English",
     "theme": "主题更换",
-    "about": "关于我们"
+    "about": "关于我们",
+    "magnet": "磁力下载"
   },
   "index": {
     "open_grab": "开启抓取",
@@ -128,7 +129,9 @@
     "port_format_error": "port 格式错误",
     "host_format_error": "host 格式错误",
     "basic_setting": "基础设置",
-    "advanced_setting": "高级设置"
+    "advanced_setting": "高级设置",
+    "torrentTrackers": "Tracker 服务器列表",
+    "torrentTrackersTip": "每行一个，用于提升磁力下载连通性，修改后对新任务生效"
   },
   "footer": {
     "title": "关于我们",
@@ -140,5 +143,34 @@
     "source_code": "软件源码",
     "help": "帮助支持",
     "update_log": "更新日志"
+  },
+  "magnet": {
+    "placeholder": "粘贴磁力链接 magnet:?xt=urn:btih:...",
+    "add": "添加",
+    "selectFile": "选择 .torrent 文件",
+    "addSuccess": "任务已添加",
+    "colName": "名称",
+    "colSize": "大小",
+    "colProgress": "进度",
+    "colSpeed": "速度",
+    "colPeers": "节点",
+    "colStatus": "状态",
+    "colAction": "操作",
+    "statusMetadata": "获取元数据中",
+    "statusDownloading": "下载中",
+    "statusPaused": "已暂停",
+    "statusDone": "已完成",
+    "statusError": "错误",
+    "pause": "暂停",
+    "resume": "恢复",
+    "cancel": "取消",
+    "cancelConfirm": "确认取消该任务？",
+    "removeData": "同时删除已下载数据",
+    "files": "文件",
+    "openDir": "打开目录",
+    "filesModalTitle": "选择要下载的文件",
+    "confirm": "确定",
+    "cancelBtn": "取消",
+    "noData": "暂无磁力下载任务"
   }
 }
