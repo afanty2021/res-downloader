@@ -8,9 +8,21 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 )
+
+// TestMain 包级全局生效（含 http_test.go）：测试 client 一律随机监听端口，
+// 不得占用 anacrolix 默认 42069——开发机上常开着应用实例
+func TestMain(m *testing.M) {
+	newTorrentClientConfig = func() *torrent.ClientConfig {
+		cfg := torrent.NewDefaultClientConfig()
+		cfg.ListenPort = 0 // 随机端口：测试不得占用 anacrolix 默认 42069
+		return cfg
+	}
+	os.Exit(m.Run())
+}
 
 func TestSafeJoin(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "downloads")

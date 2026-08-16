@@ -134,13 +134,16 @@ func newTorrentManager() *TorrentManager {
 	}
 }
 
+// newTorrentClientConfig 便于测试替换（如 ListenPort=0 随机端口，避免与运行中实例的 42069 冲突）
+var newTorrentClientConfig = torrent.NewDefaultClientConfig
+
 func (m *TorrentManager) ensureClient() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.client != nil {
 		return nil
 	}
-	cfg := torrent.NewDefaultClientConfig()
+	cfg := newTorrentClientConfig()
 	cfg.Seed = false
 	// DefaultStorage 为 nil 时 NewClient 会 storage.NewFile(cfg.DataDir) 兜底（DataDir 缺省 ""），
 	// 在进程 CWD 落一个 .torrent.db；每个 AddTorrentOpt 均显式传 Storage，兜底存储不会真正使用，
