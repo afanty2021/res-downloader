@@ -30,6 +30,12 @@ export const isValidPort = (port: number) => {
 
 export const formatSize = (size: number | string) => {
     if (typeof size === "string") return size
+    if (size > 1099511627776) {
+        return (size / 1099511627776).toFixed(2) + 'TB';
+    }
+    if (size > 1073741824) {
+        return (size / 1073741824).toFixed(2) + 'GB';
+    }
     if (size > 1048576) {
         return (size / 1048576).toFixed(2) + 'MB';
     }
