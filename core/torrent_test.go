@@ -35,3 +35,30 @@ func TestParseTrackerList(t *testing.T) {
 		t.Fatal("全空白应返回 nil")
 	}
 }
+
+func TestTorrentStateRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	st := torrentState{
+		Id: "abc", Uri: "magnet:?xt=urn:btih:aa", InfoHash: "aa",
+		Name: "n", Status: TorrentStatusMetadata, Selected: []int{0, 2},
+		SavePath: "/x/n", BaseDir: "/x",
+	}
+	if err := saveTorrentState(dir, st); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := loadTorrentState(dir, "aa")
+	if !ok || got.Id != "abc" || len(got.Selected) != 2 || got.Selected[1] != 2 {
+		t.Fatalf("round-trip 不符: %+v ok=%v", got, ok)
+	}
+	list := scanTorrentStates(dir)
+	if len(list) != 1 || list[0].InfoHash != "aa" {
+		t.Fatalf("扫描结果不符: %+v", list)
+	}
+	deleteTorrentState(dir, "aa")
+	if _, ok := loadTorrentState(dir, "aa"); ok {
+		t.Fatal("删除后不应再能加载")
+	}
+	if len(scanTorrentStates(dir)) != 0 {
+		t.Fatal("删除后扫描应为空")
+	}
+}

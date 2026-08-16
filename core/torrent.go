@@ -5,6 +5,15 @@ import (
 	"strings"
 )
 
+// 磁力任务状态常量（Task 5 的 TorrentManager 消费；按计划提前落地以支撑 Task 4 测试）
+const (
+	TorrentStatusMetadata    = "metadata"
+	TorrentStatusDownloading = "downloading"
+	TorrentStatusPaused      = "paused"
+	TorrentStatusDone        = "done"
+	TorrentStatusError       = "error"
+)
+
 // safeJoin 校验 name 相对 base 无路径穿越后返回 join 结果。
 // 拒绝：空 name（Rel 返回 "."，会导致 RemoveAll(base) 删光整个下载目录）、
 // 绝对路径、Rel 结果为 ".." 或以 "../" 开头。
