@@ -120,4 +120,58 @@ export default {
             data: data
         })
     },
+    torrentAdd(data: object) {
+        return request({
+            url: 'api/torrent-add',
+            method: 'post',
+            data: data
+        })
+    },
+    openTorrentFileDialog() {
+        return request({
+            url: 'api/open-torrent-file',
+            method: 'post',
+        })
+    },
+    torrentList() {
+        return request({
+            url: 'api/torrent-list',
+            method: 'post',
+        })
+    },
+    torrentPause(data: object) {
+        return request({
+            url: 'api/torrent-pause',
+            method: 'post',
+            data: data
+        })
+    },
+    torrentResume(data: object) {
+        return request({
+            url: 'api/torrent-resume',
+            method: 'post',
+            data: data
+        })
+    },
+    torrentCancel(data: object) {
+        return request({
+            url: 'api/torrent-cancel',
+            method: 'post',
+            data: data
+        })
+    },
+    torrentFiles(data: object) {
+        return request({
+            url: 'api/torrent-files',
+            method: 'post',
+            data: data
+        })
+    },
+    torrentSelect(data: object) {
+        return request({
+            url: 'api/torrent-select',
+            method: 'post',
+            data: data
+        })
+    },
 }

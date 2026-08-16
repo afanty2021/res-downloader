@@ -74,4 +74,31 @@ export namespace appType {
         message: string;
         data: T;  // T will be the specific type of your data
     }
+
+    interface TorrentTaskView {
+        Id: string;
+        Name: string;
+        Status: string; // metadata | downloading | paused | done | error
+        Progress: number;
+        TotalSize: number;
+        CompletedSize: number;
+        Speed: number;
+        Peers: number;
+        SavePath: string;
+        Message: string;
+    }
+
+    interface TorrentFileInfo {
+        Index: number;
+        Path: string;
+        Size: number;
+        Selected: boolean;
+    }
+
+    interface TorrentMetadataEvent {
+        Id: string;
+        Name: string;
+        TotalSize: number;
+        Files: TorrentFileInfo[];
+    }
 }
