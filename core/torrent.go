@@ -364,14 +364,22 @@ func (m *TorrentManager) emitTask(task *TorrentTask) {
 // selectedCompletionLocked 返回已勾选文件的总字节数与已完成字节数。
 // 勾选全部（Selected==nil）时退化为全量；完成判定必须基于它而非 t.Length()/t.Complete()——
 // 后两者不感知 piece 优先级，部分勾选任务会永久无法完成（评审 F1）。
-// metadata 阶段（info 未就绪）返回 (0, 0)：t.Files() 要求 info 先就绪（内部 *t.files 为 nil
-// 会 panic），且此时无任何文件进度可言，与旧视图 Length/BytesCompleted 的 0 值一致
+// metadata 阶段（info 未就绪/Files 未初始化）返回 (0, 0)，与旧视图 Length/BytesCompleted
+// 的 0 值一致，此时无任何文件进度可言
 func (task *TorrentTask) selectedCompletionLocked() (total, completed int64) {
-	if task.t.Info() == nil {
+	if task.t == nil || task.Status == TorrentStatusMetadata {
+		// 用 Status 门控而非 t.Info()：上游 setInfo 先发布 info（torrent.go:566）后才 initFiles
+		// （:573），Info()!=nil 而 Files()==nil 的微秒级窗口会让 progressLoop panic 杀进程；
+		// 转 Downloading 在 task.mu 下严格晚于 GotInfo，而 GotInfo 严格晚于 initFiles，无窗口
 		return 0, 0
 	}
+	// 勾选集合先建一次（O(files+selected)），勿在循环内逐文件 containsInt（O(files×selected)）；files() 同此模式
+	selected := map[int]bool{}
+	for _, i := range task.Selected {
+		selected[i] = true
+	}
 	for i, f := range task.t.Files() {
-		if task.Selected == nil || containsInt(task.Selected, i) {
+		if task.Selected == nil || selected[i] {
 			total += f.Length()
 			completed += f.BytesCompleted()
 		}
