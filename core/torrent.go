@@ -554,9 +554,9 @@ func (m *TorrentManager) cancel(id string, removeData bool) error {
 	if removeData {
 		// 允许清单：仅"磁盘上确实拥有数据"的状态（downloading/paused/done，Name 已是 info 名）可删。
 		// metadata 与 error（元数据超时）阶段的任务磁盘上无任何数据，且 Name 是任意 dn= 文本——
-		// safeJoin 只拦穿越不拦普通相对名，而本仓库 /api/* 对 CORS 全开（middleware.go），
-		// 恶意网页可链式 add + 等待 5 分钟超时 + cancel(removeData) 点名删除 SaveDirectory 下的
-		// 任意同名子目录。用允许清单而非黑名单，防止再漏终态。
+		// safeJoin 只拦穿越不拦普通相对名，而 /api/* 曾对任意网页全开（现已加 Origin 门控，
+		// middleware.go），恶意网页仍可能链式 add + 等待 5 分钟超时 + cancel(removeData) 点名删除
+		// SaveDirectory 下的任意同名子目录。用允许清单而非黑名单，防止再漏终态。
 		if status != TorrentStatusDownloading && status != TorrentStatusPaused && status != TorrentStatusDone {
 			globalLogger.Esg(errors.New("task owns no data on disk"), "skip removeData: 磁盘上无该任务数据")
 			return nil
