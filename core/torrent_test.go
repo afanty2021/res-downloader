@@ -264,3 +264,79 @@ func TestTorrentManagerRestorePausedTorrentFile(t *testing.T) {
 		t.Fatalf("恢复后 Name 应为 info 名, got %s", name)
 	}
 }
+
+// TestTorrentSelectedCompletionPartial 回归评审 F1：完成判定必须基于已勾选文件，
+// 而非 t.Length()/t.Complete() 全量——selectFiles 把未勾选文件置 PiecePriorityNone 后
+// 其 piece 永不下载，旧的全量判定永远不满足，部分勾选任务会永久卡在 downloading。
+// 经 restore() 的 AddTorrentOpt(InfoBytes) 离线添加（GotInfo 立即，且不触发前端事件发送）。
+func TestTorrentSelectedCompletionPartial(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	saveDir := t.TempDir()
+	globalConfig = &Config{SaveDirectory: saveDir, TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "")
+	}
+
+	// 双文件双 piece 种子：file1="aaaa"（4B，piece1=sha1("aaaa")）、file2="bbbb"（4B，piece2）
+	p1 := sha1.Sum([]byte("aaaa"))
+	p2 := sha1.Sum([]byte("bbbb"))
+	pieces := make([]byte, 0, len(p1)+len(p2))
+	pieces = append(pieces, p1[:]...)
+	pieces = append(pieces, p2[:]...)
+	info := metainfo.Info{
+		Name: "sel-files", PieceLength: 4, Pieces: pieces,
+		Files: []metainfo.FileInfo{
+			{Path: []string{"f1.bin"}, Length: 4},
+			{Path: []string{"f2.bin"}, Length: 4},
+		},
+	}
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoSha := sha1.Sum(infoBytes)
+	ihHex := metainfo.Hash(infoSha).HexString()
+
+	st := torrentState{
+		Id: "sel1", InfoHash: ihHex, Name: "sel-files",
+		Status: TorrentStatusDownloading, BaseDir: saveDir, // Selected 留 nil = 全部勾选
+	}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTorrentFile(dataDir, ihHex, metainfo.MetaInfo{InfoBytes: infoBytes}); err != nil {
+		t.Fatal(err)
+	}
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.restore()
+
+	task := m.findByInfoHash(ihHex)
+	if task == nil {
+		t.Fatal("restore 后任务应入表")
+	}
+	task.mu.Lock()
+	total, completed := task.selectedCompletionLocked()
+	task.mu.Unlock()
+	if total != 8 || completed != 0 {
+		t.Fatalf("Selected=nil 应退化为全量 (8, 0), got (%d, %d)", total, completed)
+	}
+
+	if err := m.selectFiles(task.Id, []int{0}); err != nil {
+		t.Fatal(err)
+	}
+	task.mu.Lock()
+	total, completed = task.selectedCompletionLocked()
+	fullLength := task.t.Length() // 锁内读取，证明全量与选中量的差异真实存在
+	task.mu.Unlock()
+	if total != 4 || completed != 0 {
+		t.Fatalf("只勾选 file1 时 total 必须只算勾选文件 (4, 0), got (%d, %d)", total, completed)
+	}
+	if fullLength != 8 {
+		t.Fatalf("t.Length() 仍是全量 8（与选中量 4 的差异正是原 bug 核心）, got %d", fullLength)
+	}
+}

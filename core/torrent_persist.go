@@ -34,7 +34,14 @@ func saveTorrentState(dir string, st torrentState) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, st.InfoHash+".json"), data, 0o644)
+	// 临时文件 + rename 原子替换：os.WriteFile 直写中途崩溃会留下半截 json，
+	// 恢复时 unmarshal 失败被静默丢弃（评审 F3）；rename 前不 fsync，原子性已覆盖主要崩溃窗口
+	path := filepath.Join(dir, st.InfoHash+".json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func loadTorrentState(dir, infoHash string) (torrentState, bool) {
@@ -54,17 +61,29 @@ func deleteTorrentState(dir, infoHash string) {
 	_ = os.Remove(filepath.Join(dir, infoHash+".torrent"))
 }
 
-// writeTorrentFile 落盘元数据（Metainfo 返回值类型，经 mi.Write 写出）
+// writeTorrentFile 落盘元数据（Metainfo 返回值类型，经 mi.Write 写出）。
+// 临时文件 + rename 原子替换：os.Create 直写目标路径中途崩溃会留下损坏的 .torrent，
+// 恢复时 LoadFromFile 失败导致任务被丢弃（评审 F3）
 func writeTorrentFile(dir, infoHash string, mi metainfo.MetaInfo) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(filepath.Join(dir, infoHash+".torrent"))
+	path := filepath.Join(dir, infoHash+".torrent")
+	tmp := path + ".tmp"
+	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return mi.Write(f)
+	if err := mi.Write(f); err == nil {
+		err = f.Close()
+	} else {
+		f.Close()
+	}
+	if err != nil {
+		_ = os.Remove(tmp) // 半截临时文件清理；目标路径未动
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func scanTorrentStates(dir string) []torrentState {

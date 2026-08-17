@@ -326,7 +326,10 @@ func (m *TorrentManager) waitMetadata(ctx context.Context, task *TorrentTask, t 
 		task.Message = "获取元数据超时"
 		task.mu.Unlock()
 		deleteTorrentState(torrentPersistDir(), task.InfoHash)
-		m.emitTask(task)
+		// 迟到的超时事件不得复活已 cancel（出表）的任务——前端 upsertTask 会插回幽灵行（评审 F5）
+		if _, stillExists := m.tasks.Load(task.Id); stillExists {
+			m.emitTask(task)
+		}
 	}
 }
 
@@ -358,6 +361,24 @@ func (m *TorrentManager) emitTask(task *TorrentTask) {
 	httpServerOnce.send(torrentProgressEvent, view)
 }
 
+// selectedCompletionLocked 返回已勾选文件的总字节数与已完成字节数。
+// 勾选全部（Selected==nil）时退化为全量；完成判定必须基于它而非 t.Length()/t.Complete()——
+// 后两者不感知 piece 优先级，部分勾选任务会永久无法完成（评审 F1）。
+// metadata 阶段（info 未就绪）返回 (0, 0)：t.Files() 要求 info 先就绪（内部 *t.files 为 nil
+// 会 panic），且此时无任何文件进度可言，与旧视图 Length/BytesCompleted 的 0 值一致
+func (task *TorrentTask) selectedCompletionLocked() (total, completed int64) {
+	if task.t.Info() == nil {
+		return 0, 0
+	}
+	for i, f := range task.t.Files() {
+		if task.Selected == nil || containsInt(task.Selected, i) {
+			total += f.Length()
+			completed += f.BytesCompleted()
+		}
+	}
+	return total, completed
+}
+
 // snapshotLocked 生成进度视图；调用方必须已持 task.mu
 func (task *TorrentTask) snapshotLocked() TorrentTaskView {
 	if task.t == nil && task.hasFinal {
@@ -368,8 +389,8 @@ func (task *TorrentTask) snapshotLocked() TorrentTaskView {
 		SavePath: task.SavePath, Message: task.Message, Speed: task.speed,
 	}
 	if task.t != nil {
-		view.CompletedSize = task.t.BytesCompleted()
-		view.TotalSize = task.t.Length()
+		// selected-aware：部分勾选任务的进度条也能到 100%（Selected==nil 时与全量一致，评审 F1）
+		view.TotalSize, view.CompletedSize = task.selectedCompletionLocked()
 		view.Peers = task.t.Stats().ActivePeers
 		if view.TotalSize > 0 {
 			view.Progress = int(view.CompletedSize * 100 / view.TotalSize)
@@ -550,7 +571,7 @@ func (m *TorrentManager) progressLoop() {
 					return true
 				}
 				completed := task.t.BytesCompleted()
-				total := task.t.Length()
+				selTotal, selCompleted := task.selectedCompletionLocked() // speed 采样仍用全量 BytesCompleted
 				delta := completed - task.lastBytes
 				if delta < 0 {
 					delta = 0 // piece 校验重算可能回退
@@ -558,7 +579,9 @@ func (m *TorrentManager) progressLoop() {
 				task.lastBytes = completed
 				task.speed = delta
 
-				if task.Status == TorrentStatusDownloading && total > 0 && completed >= total && task.t.Complete().Bool() {
+				// 不用 t.Complete()：它要求全部 piece 完成而不感知优先级，部分勾选任务会永久卡在
+				// downloading（评审 F1）；selTotal==0 表示用户取消勾选了全部文件，保持 downloading 不触发 done
+				if task.Status == TorrentStatusDownloading && selTotal > 0 && selCompleted >= selTotal {
 					task.Status = TorrentStatusDone
 					task.speed = 0
 					dir := torrentPersistDir()
@@ -701,6 +724,9 @@ func (m *TorrentManager) restore() {
 				globalLogger.Esg(err, "restore: 重加磁力失败 %s", st.Uri)
 				deleteTorrentState(dir, st.InfoHash)
 			}
+		} else {
+			// .torrent 加载失败且 Uri 为空：任务在此被静默丢弃，不留日志则完全无迹可循（评审 F3）
+			globalLogger.Esg(loadErr, "restore: .torrent 加载失败且 Uri 为空，任务被丢弃 %s", st.InfoHash)
 		}
 	}
 }
