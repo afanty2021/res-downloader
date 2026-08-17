@@ -51,6 +51,8 @@ func loadTorrentState(dir, infoHash string) (torrentState, bool) {
 		return st, false
 	}
 	if err := json.Unmarshal(data, &st); err != nil {
+		// 文件存在但内容损坏：不再静默跳过，至少留一条日志可循（评审 F3 同类）
+		globalLogger.Esg(err, "损坏的任务状态文件（将跳过）: %s", infoHash)
 		return st, false
 	}
 	return st, true

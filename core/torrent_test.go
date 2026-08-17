@@ -340,3 +340,84 @@ func TestTorrentSelectedCompletionPartial(t *testing.T) {
 		t.Fatalf("t.Length() 仍是全量 8（与选中量 4 的差异正是原 bug 核心）, got %d", fullLength)
 	}
 }
+
+// TestTorrentSelectFilesCancelsStickyPiecePriority 回归 B-1：DownloadAll 会把全部 piece 抬到
+// piece 级 Normal 且该优先级粘滞（有效优先级 = max(piece 级, 文件级)），仅靠 SetPriority(File)
+// 无法把未勾选文件降回 None——取消勾选形同虚设。修复在 selectFiles 设文件优先级前先
+// CancelPieces 清掉 piece 特有优先级。经 restore() 的 Selected=nil + DownloadAll 路径构造
+// 粘滞态后验证（不启动 waitMetadata，不发前端事件）。
+func TestTorrentSelectFilesCancelsStickyPiecePriority(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	saveDir := t.TempDir()
+	globalConfig = &Config{SaveDirectory: saveDir, TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "")
+	}
+
+	// 双文件双 piece 种子（与 F1 回归同构）：file1="aaaa"（piece0）、file2="bbbb"（piece1），
+	// PieceLength=4 使文件与 piece 一一对应，断言可直接落到 PieceState
+	p1 := sha1.Sum([]byte("aaaa"))
+	p2 := sha1.Sum([]byte("bbbb"))
+	pieces := make([]byte, 0, len(p1)+len(p2))
+	pieces = append(pieces, p1[:]...)
+	pieces = append(pieces, p2[:]...)
+	info := metainfo.Info{
+		Name: "sticky-files", PieceLength: 4, Pieces: pieces,
+		Files: []metainfo.FileInfo{
+			{Path: []string{"f1.bin"}, Length: 4},
+			{Path: []string{"f2.bin"}, Length: 4},
+		},
+	}
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoSha := sha1.Sum(infoBytes)
+	ihHex := metainfo.Hash(infoSha).HexString()
+
+	// Selected=nil + downloading → restore 走 DownloadAll()，全部 piece 被抬到 piece 级 Normal
+	// （这正是修复前用户"先全选下载、后取消勾选"会进入的粘滞态）
+	st := torrentState{
+		Id: "sticky1", InfoHash: ihHex, Name: "sticky-files",
+		Status: TorrentStatusDownloading, BaseDir: saveDir,
+	}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTorrentFile(dataDir, ihHex, metainfo.MetaInfo{InfoBytes: infoBytes}); err != nil {
+		t.Fatal(err)
+	}
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.restore()
+
+	task := m.findByInfoHash(ihHex)
+	if task == nil {
+		t.Fatal("restore 后任务应入表")
+	}
+
+	// 空选拒绝：空数组会存成 Selected=nil，语义反转为"全部勾选"
+	if err := m.selectFiles(task.Id, []int{}); err == nil {
+		t.Fatal("空勾选列表应返回 error")
+	}
+
+	// 只勾 file1：file2 所在 piece（index 1）必须真正降回 None（修复前因 DownloadAll 的
+	// 粘滞 piece 优先级仍为 Normal——正是 B-1），file1 的 piece0 保持 Normal
+	if err := m.selectFiles(task.Id, []int{0}); err != nil {
+		t.Fatal(err)
+	}
+	task.mu.Lock()
+	p0 := task.t.PieceState(0).Priority
+	p1Priority := task.t.PieceState(1).Priority
+	task.mu.Unlock()
+	if p1Priority != torrent.PiecePriorityNone {
+		t.Fatalf("未勾选文件的起始 piece 应为 None, got %v", p1Priority)
+	}
+	if p0 != torrent.PiecePriorityNormal {
+		t.Fatalf("勾选文件的起始 piece 应保持 Normal, got %v", p0)
+	}
+}

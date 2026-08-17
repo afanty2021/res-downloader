@@ -41,6 +41,12 @@ watch(() => props.showModal, (v) => {
   if (v) load()
 })
 
+// 弹窗开着时另一任务的 metadata 到达会把本组件的 taskId 换成新任务：必须重载文件表，
+// 否则确认会把 A 任务的勾选按下标写进 B 任务（串台）
+watch(() => props.taskId, () => {
+  if (props.showModal) load()
+})
+
 const toggle = (row: appType.TorrentFileInfo, checked: boolean) => {
   row.Selected = checked
 }

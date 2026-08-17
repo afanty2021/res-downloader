@@ -58,6 +58,28 @@ func parseTrackerList(text string) [][]string {
 	return out
 }
 
+// filterUDPTrackers 在配置 HTTP 代理时剔除 UDP tracker：UDP announce 不走代理，会泄露
+// 真实 IP（与 ensureClient 禁 DHT 同因；局限：peer 间直连仍不经代理）。tier 内逐条过滤，
+// 混合 tier（如 .torrent 的 announce-list [udp://a, http://b]）保留非 UDP 部分
+func filterUDPTrackers(tiers [][]string, proxied bool) [][]string {
+	if !proxied {
+		return tiers
+	}
+	kept := make([][]string, 0, len(tiers))
+	for _, tier := range tiers {
+		urls := make([]string, 0, len(tier))
+		for _, tr := range tier {
+			if !strings.HasPrefix(tr, "udp://") {
+				urls = append(urls, tr)
+			}
+		}
+		if len(urls) > 0 {
+			kept = append(kept, urls)
+		}
+	}
+	return kept
+}
+
 const (
 	torrentMetadataTimeout = 5 * time.Minute
 	torrentProgressEvent   = "torrentProgress"
@@ -72,7 +94,10 @@ type TorrentManager struct {
 	tasks    sync.Map                            // Id -> *TorrentTask
 	storages map[string]storage.ClientImplCloser // 按 BaseDir 缓存共享存储，防同目录 piece-completion 锁竞争
 	mu       sync.Mutex                          // 保护 storages 与 client 懒初始化（并发首次 add 会竞写 client）
-	quit     chan struct{}
+	// addMu 闭合并发添加同 infohash 双任务的 check-then-act 窗口（findByInfoHash 判存与
+	// tasks.Store 之间）；锁序恒为 addMu → m.mu → task.mu 单向，任何路径不得反向获取
+	addMu sync.Mutex
+	quit  chan struct{}
 }
 
 type TorrentTask struct {
@@ -145,13 +170,22 @@ func (m *TorrentManager) ensureClient() error {
 	}
 	cfg := newTorrentClientConfig()
 	cfg.Seed = false
+	cfg.ListenPort = 0                 // 随机端口：默认 42069 会与本机其他 BT 客户端/应用实例冲突
+	cfg.NoDefaultPortForwarding = true // 禁 UPnP 自动打洞：下载工具不应擅改用户路由器的端口映射
 	// DefaultStorage 为 nil 时 NewClient 会 storage.NewFile(cfg.DataDir) 兜底（DataDir 缺省 ""），
 	// 在进程 CWD 落一个 .torrent.db；每个 AddTorrentOpt 均显式传 Storage，兜底存储不会真正使用，
 	// 此处只为把该文件挪进下载目录（add 调用本函数前已校验 SaveDirectory 非空）
 	cfg.DataDir = globalConfig.SaveDirectory
 	if globalConfig.UpstreamProxy != "" {
-		if u, err := url.Parse(globalConfig.UpstreamProxy); err == nil {
+		u, err := url.Parse(globalConfig.UpstreamProxy)
+		if err != nil {
+			// 解析失败不致命：降级直连并留日志（原先静默忽略，用户无从得知代理未生效）
+			globalLogger.Esg(err, "解析 UpstreamProxy 失败，磁力客户端将直连")
+		} else {
 			cfg.HTTPProxy = http.ProxyURL(u) // 函数类型，不能直接赋 *url.URL
+			// DHT 走 UDP，不经 HTTP 代理，会泄露真实 IP，配置代理时禁用；UDP tracker 同理，
+			// 在 add/restore 的 tracker 合并处过滤 udp:// 条目（局限：peer 间直连仍不经代理）
+			cfg.NoDHT = true
 		}
 	}
 	cl, err := torrent.NewClient(cfg)
@@ -189,6 +223,8 @@ func (m *TorrentManager) findByInfoHash(ih string) *TorrentTask {
 }
 
 func (m *TorrentManager) add(uri, filePath string) (string, error) {
+	m.addMu.Lock() // 闭合并发同 infohash 双任务的 check-then-act 窗口；锁序见 addMu 字段注释
+	defer m.addMu.Unlock()
 	var (
 		infoHash       metainfo.Hash
 		sourceTrackers [][]string
@@ -224,7 +260,15 @@ func (m *TorrentManager) add(uri, filePath string) (string, error) {
 
 	ihKey := infoHash.HexString() // base32 btih 亦归一为 40 位小写 hex
 	if old := m.findByInfoHash(ihKey); old != nil {
-		return old.Id, nil // 幂等
+		old.mu.Lock()
+		oldStatus := old.Status
+		old.mu.Unlock()
+		if oldStatus != TorrentStatusError {
+			return old.Id, nil // 幂等
+		}
+		// error 任务（元数据超时等）已死，spec 承诺"可重新添加"：先移除死任务再走全新添加；
+		// 忽略 cancel 返回错误——最坏情形任务已出表，继续添加即可
+		_ = m.cancel(old.Id, false)
 	}
 
 	baseDir := globalConfig.SaveDirectory
@@ -271,6 +315,7 @@ func (m *TorrentManager) add(uri, filePath string) (string, error) {
 
 	// tracker：add 后、等 GotInfo 前立即加——元数据阶段就要靠 tracker 找 peer（BEP 9）
 	allTrackers := append(sourceTrackers, parseTrackerList(globalConfig.TorrentTrackers)...)
+	allTrackers = filterUDPTrackers(allTrackers, globalConfig.UpstreamProxy != "")
 	if len(allTrackers) > 0 {
 		t.AddTrackers(allTrackers)
 	}
@@ -311,7 +356,11 @@ func (m *TorrentManager) waitMetadata(ctx context.Context, task *TorrentTask, t 
 			globalLogger.Esg(err, "save torrent state on gotinfo")
 		}
 		task.mu.Unlock()
-		httpServerOnce.send(torrentMetadataEvent, payload)
+		// 迟到的 GotInfo 事件同样不得复活已 cancel（出表）的任务——upsertTask 会插回
+		// 幽灵行（与超时分支同因，评审 F5）
+		if _, stillExists := m.tasks.Load(task.Id); stillExists {
+			httpServerOnce.send(torrentMetadataEvent, payload)
+		}
 	case <-ctx.Done():
 		return
 	case <-time.After(torrentMetadataTimeout):
@@ -370,7 +419,8 @@ func (task *TorrentTask) selectedCompletionLocked() (total, completed int64) {
 	if task.t == nil || task.Status == TorrentStatusMetadata {
 		// 用 Status 门控而非 t.Info()：上游 setInfo 先发布 info（torrent.go:566）后才 initFiles
 		// （:573），Info()!=nil 而 Files()==nil 的微秒级窗口会让 progressLoop panic 杀进程；
-		// 转 Downloading 在 task.mu 下严格晚于 GotInfo，而 GotInfo 严格晚于 initFiles，无窗口
+		// GotInfo 由 onSetInfo（torrent.go:604）close(gotMetainfoC) 触发，严格晚于 initFiles
+		// （:573），转 Downloading 又严格晚于 GotInfo，故到达本函数计算分支时 Files() 必已就绪
 		return 0, 0
 	}
 	// 勾选集合先建一次（O(files+selected)），勿在循环内逐文件 containsInt（O(files×selected)）；files() 同此模式
@@ -522,6 +572,10 @@ func (m *TorrentManager) files(id string) ([]TorrentFileInfo, error) {
 }
 
 func (m *TorrentManager) selectFiles(id string, indexes []int) error {
+	if len(indexes) == 0 {
+		// 空数组会存成 Selected=nil（json/内存语义均反转成"全部勾选"），必须拒绝
+		return errors.New("至少选择一个文件")
+	}
 	v, ok := m.tasks.Load(id)
 	if !ok {
 		return errors.New("任务不存在")
@@ -532,6 +586,12 @@ func (m *TorrentManager) selectFiles(id string, indexes []int) error {
 	if task.t == nil || (task.Status != TorrentStatusDownloading && task.Status != TorrentStatusPaused) {
 		return errors.New("元数据未就绪")
 	}
+	// B-1：DownloadAll 把每个 piece 抬到 piece 级 Normal 且该优先级粘滞（有效优先级 =
+	// max(piece 级, 文件级)），仅靠下方的 SetPriority(File) 无法把未勾选文件降回 None——
+	// 取消勾选形同虚设。CancelPieces(0, NumPieces) 清掉全部 piece 特有优先级（上游注释
+	// 明言其语义），文件级优先级随即成为唯一决定者。持 task.mu 调用安全：CancelPieces
+	// 获取的 client 锁在锁序中位于任何 task.mu 之内（现状 SetPriority 同此）
+	task.t.CancelPieces(0, task.t.NumPieces())
 	want := map[int]bool{}
 	for _, i := range indexes {
 		want[i] = true
@@ -578,13 +638,14 @@ func (m *TorrentManager) progressLoop() {
 					task.mu.Unlock() // 终态快照已随终态事件发出
 					return true
 				}
-				completed := task.t.BytesCompleted()
-				selTotal, selCompleted := task.selectedCompletionLocked() // speed 采样仍用全量 BytesCompleted
-				delta := completed - task.lastBytes
+				// speed 与进度同口径（selCompleted delta）：全选时与全量 BytesCompleted 等价，
+				// 部分勾选时不再把未勾选文件的（不存在的）流量计入速度
+				selTotal, selCompleted := task.selectedCompletionLocked()
+				delta := selCompleted - task.lastBytes
 				if delta < 0 {
-					delta = 0 // piece 校验重算可能回退
+					delta = 0 // piece 校验重算或勾选变更可能回退
 				}
-				task.lastBytes = completed
+				task.lastBytes = selCompleted
 				task.speed = delta
 
 				// 不用 t.Complete()：它要求全部 piece 完成而不感知优先级，部分勾选任务会永久卡在
@@ -683,10 +744,18 @@ func (m *TorrentManager) restore() {
 			})
 			trackers := parseTrackerList(globalConfig.TorrentTrackers)
 			trackers = append(trackers, [][]string(mi.AnnounceList)...) // .torrent 自带 tracker 是磁力路径拿不到的新来源
+			trackers = filterUDPTrackers(trackers, globalConfig.UpstreamProxy != "")
 			if len(trackers) > 0 {
 				t.AddTrackers(trackers)
 			}
-			<-t.GotInfo() // InfoBytes 已提供，立即返回
+			// InfoBytes 已提供时 GotInfo 通常立即返回，但仍要防坏种子把单 goroutine 的
+			// restore 永久卡死——后续任务会全部丢失
+			select {
+			case <-t.GotInfo():
+			case <-time.After(30 * time.Second):
+				globalLogger.Esg(errors.New(st.InfoHash), "restore: GotInfo 超时（种子可能损坏）")
+				continue
+			}
 
 			task := &TorrentTask{
 				Id: st.Id, InfoHash: st.InfoHash, Selected: st.Selected,
@@ -721,7 +790,11 @@ func (m *TorrentManager) restore() {
 				httpServerOnce.send(torrentProgressEvent, view)
 				continue
 			} else {
-				t.DownloadAll()
+				// B-1：Selected != nil 时文件优先级已在上方设好（Normal 驱动下载），
+				// DownloadAll 会把全部 piece 顶回 piece 级 Normal（粘滞），勾选随即失效
+				if st.Selected == nil {
+					t.DownloadAll()
+				}
 			}
 			task.mu.Unlock()
 			continue
