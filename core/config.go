@@ -199,6 +199,17 @@ func getDefaultTorrentTrackers() string {
 		"udp://opentracker.i2p.rocks:6969/announce",
 		"udp://tracker.internetwarriors.net:1337/announce",
 		"udp://bt1.archive.org:6969/announce",
+		// HTTP(TCP) tracker：ISP 干扰 UDP 或配置了代理（UDP 被过滤）时的备用发现路径，2026-08 实测可达
+		"http://tracker.dler.org:6969/announce",
+		"http://tracker.dler.com:6969/announce",
+		"http://tracker.zhuqiy.com:80/announce",
+		"http://tracker.opentrackr.org:1337/announce",
+		"http://tracker.qu.ax:6969/announce",
+		"http://tracker.renfei.net:8080/announce",
+		"http://tracker.moxing.party:6969/announce",
+		"http://tracker.xiaoduola.xyz:6969/announce",
+		"http://tr.kxmp.cf:80/announce",
+		"http://tracker.sbsub.com:2710/announce",
 	}, "\n")
 }
 
