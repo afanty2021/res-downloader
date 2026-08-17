@@ -203,10 +203,15 @@ func (m *TorrentManager) ensureClient() error {
 	cfg.Seed = false
 	cfg.ListenPort = 0                 // 随机端口：默认 42069 会与本机其他 BT 客户端/应用实例冲突
 	cfg.NoDefaultPortForwarding = true // 禁 UPnP 自动打洞：下载工具不应擅改用户路由器的端口映射
-	// DefaultStorage 为 nil 时 NewClient 会 storage.NewFile(cfg.DataDir) 兜底（DataDir 缺省 ""），
-	// 在进程 CWD 落一个 .torrent.db；每个 AddTorrentOpt 均显式传 Storage，兜底存储不会真正使用，
-	// 此处只为把该文件挪进下载目录（add 调用本函数前已校验 SaveDirectory 非空）
-	cfg.DataDir = globalConfig.SaveDirectory
+	// NewClient 对 nil DefaultStorage 会 storage.NewFile(cfg.DataDir) 兜底，且 NewFile 会
+	// **立即**打开该目录的 piece-completion DB（file-client.go: NewFile→pieceCompletionForDir）
+	// 并持有整个 client 生命周期。DataDir 绝不能指向 SaveDirectory：storageFor 会对同一目录
+	// 再开一次，非 cgo 构建（bolt，如 Windows 交叉编译）第二次 open 按 flock 互斥超时失败，
+	// 静默退化为内存版 piece-completion——重启/热重建后未完成 piece 全部重校验重下（九评 A）。
+	// 指向持久化目录下的独立子目录：与任何 SaveDirectory 都不重叠（scanTorrentStates 跳过
+	// 子目录，互不干扰），也不再往用户下载目录丢 .torrent.db。每个 AddTorrentOpt 均显式传
+	// Storage，该兜底存储不会被真实使用
+	cfg.DataDir = filepath.Join(torrentPersistDir(), "client-data")
 	if u, ok := torrentProxied(); ok {
 		cfg.HTTPProxy = http.ProxyURL(u) // 函数类型，不能直接赋 *url.URL
 		// DHT 走 UDP，不经 HTTP 代理，会泄露真实 IP，配置代理时禁用；UDP tracker 同理，

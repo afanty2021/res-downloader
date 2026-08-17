@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/base32"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
 )
 
 // TestMain 包级全局生效（含 http_test.go）：测试 client 一律随机监听端口，
@@ -686,6 +688,102 @@ func TestRestoreCorruptTorrentDropped(t *testing.T) {
 	}
 	if m.findByInfoHash(ihHex) != nil {
 		t.Fatal("坏种子不应入表")
+	}
+}
+
+// TestProgressLoopMarksDone 回归九评测试缺口：此前所有 rebuild/restore 系测试都在首个
+// 1s tick 前 stopLoop，progressLoop 的完成判定（downloading → done 迁移、终态视图缓存、
+// 持久化、Drop 停做种）从未被任何测试真实驱动——把完成判定改回旧的全量判定整套测试仍全绿。
+// 本用例预置"磁盘数据 + piece 完成标记"，让 restore 后 selectedCompletion 立即满量，
+// 真实跑过 tick 断言全部终态副作用。
+func TestProgressLoopMarksDone(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	saveDir := t.TempDir()
+	globalConfig = &Config{SaveDirectory: saveDir, TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "")
+	}
+
+	infoBytes, ihHex := buildTwoFileTorrent(t, "tick-done")
+	var info metainfo.Info
+	if err := bencode.Unmarshal(infoBytes, &info); err != nil {
+		t.Fatal(err)
+	}
+	// 磁盘数据（file 布局 <saveDir>/<name>/<path>）+ piece 完成标记（client 添加 torrent
+	// 时从完成 DB 初始化 piece 状态，不对磁盘重哈希校验）
+	contents := []string{"aaaa", "bbbb"}
+	for i, f := range info.Files {
+		p := filepath.Join(saveDir, info.Name, filepath.Join(f.Path...))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(contents[i]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ih metainfo.Hash
+	if err := ih.FromHexString(ihHex); err != nil {
+		t.Fatal(err)
+	}
+	s := storage.NewFile(saveDir)
+	ti, err := s.OpenTorrent(context.Background(), &info, ih)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < info.NumPieces(); i++ {
+		if err := ti.Piece(info.Piece(i)).MarkComplete(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ti.Close()
+	s.Close() // 先于 restore 关闭，避免与 storageFor 打开同一完成 DB 竞争
+
+	st := torrentState{Id: "tick1", InfoHash: ihHex, Name: "tick-done", Status: TorrentStatusDownloading, BaseDir: saveDir}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTorrentFile(dataDir, ihHex, metainfo.MetaInfo{InfoBytes: infoBytes}); err != nil {
+		t.Fatal(err)
+	}
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.startupRestore()
+
+	task := m.findByInfoHash(ihHex)
+	if task == nil {
+		t.Fatal("restore 后任务应入表")
+	}
+	// 手动起进度循环（newTorrentManager 不自动起；事件发送被 send 的未就绪守卫静默丢弃）
+	go m.progressLoop()
+	defer m.stopLoop()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		task.mu.Lock()
+		status, tAlive, hasFinal := task.Status, task.t != nil, task.hasFinal
+		task.mu.Unlock()
+		if status == TorrentStatusDone {
+			if tAlive {
+				t.Fatal("done 后 task.t 必须 Drop 置 nil（停做种）")
+			}
+			if !hasFinal {
+				t.Fatal("done 应缓存终态视图（t=nil 后 list 仍显示 100%）")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("progressLoop 应在首个 tick 将已完成任务迁移为 done, got %s", status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// done 迁移同步持久化（重启后按 done 恢复，不再误判 downloading）
+	got, ok := loadTorrentState(dataDir, ihHex)
+	if !ok || got.Status != TorrentStatusDone {
+		t.Fatalf("done 迁移应同步持久化, got %+v ok=%v", got, ok)
 	}
 }
 
