@@ -225,6 +225,12 @@ func (m *TorrentManager) findByInfoHash(ih string) *TorrentTask {
 func (m *TorrentManager) add(uri, filePath string) (string, error) {
 	m.addMu.Lock() // 闭合并发同 infohash 双任务的 check-then-act 窗口；锁序见 addMu 字段注释
 	defer m.addMu.Unlock()
+	return m.addNoLock(uri, filePath)
+}
+
+// addNoLock 是 add 的实现体，调用方必须已持 addMu。单独成函数是因为 rebuild 持 addMu
+// 调 restore、restore 再重加 Uri-only 任务——若此处（或 restore）重取 addMu 会自己锁死自己
+func (m *TorrentManager) addNoLock(uri, filePath string) (string, error) {
 	var (
 		infoHash       metainfo.Hash
 		sourceTrackers [][]string
@@ -624,11 +630,19 @@ func (m *TorrentManager) list() []TorrentTaskView {
 
 // progressLoop 每秒汇总活跃任务进度并推送；终态任务不轮询（防 Drop 后使用）
 func (m *TorrentManager) progressLoop() {
+	// 入口在 m.mu 下捕获 quit 并全程绑定该 chan：rebuild 会换新 chan，若每轮 select
+	// 重读 m.quit，恰在换 chan 瞬间读到新 chan 的循环会永远等不到旧 chan 的关闭信号而失控
+	m.mu.Lock()
+	quit := m.quit
+	m.mu.Unlock()
+	if quit == nil {
+		return // stopLoop 已先行（close 与 rebuild 尾部竞态）：nil chan 永不就绪，直接退出防僵尸循环
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-m.quit:
+		case <-quit:
 			return
 		case <-ticker.C:
 			m.tasks.Range(func(_, v any) bool {
@@ -675,8 +689,19 @@ func (m *TorrentManager) progressLoop() {
 	}
 }
 
+// stopLoop 关闭进度循环的退出信号并置 nil；幂等（重复/并发调用不会 double-close panic）。
+// close 与 rebuild 共用——quit 的生命周期随重建轮转，裸 close(m.quit) 迟早 panic
+func (m *TorrentManager) stopLoop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.quit != nil {
+		close(m.quit)
+		m.quit = nil
+	}
+}
+
 func (m *TorrentManager) close() {
-	close(m.quit)
+	m.stopLoop()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.tasks.Range(func(_, v any) bool {
@@ -698,6 +723,48 @@ func (m *TorrentManager) close() {
 		_ = s.Close()
 		delete(m.storages, dir)
 	}
+}
+
+// rebuild 热重建磁力客户端：UpstreamProxy 等客户端级配置变更后调用，
+// 等价"重启应用"对磁力模块的效果（进程不退、其它功能不受影响）。
+// 任务先清表、client 关闭后由 restore 从持久化全量恢复（连接断开、已下载数据经校验复用）。
+func (m *TorrentManager) rebuild() {
+	m.addMu.Lock() // 与并发 add/二次 rebuild 串行
+	defer m.addMu.Unlock()
+
+	// 清任务表：先于关 client，让并发 pause/cancel 收到"任务不存在"而非对已关 client 竞写。
+	// 不逐任务 Drop——client.Close 统一回收；cancelMeta 终止元数据等待 goroutine。
+	// task.mu 下把 t 置 nil（与 close() 同一防御）：waitMetadata 的 GotInfo 分支在锁内复查
+	// t==nil 即退出，否则 select 在 GotInfo 已就绪时可能不选 ctx.Done，对已关 client 调
+	// DownloadAll 并把旧任务状态写回持久化、覆盖 restore 刚恢复的新任务
+	m.tasks.Range(func(k, _ any) bool {
+		if v, ok := m.tasks.LoadAndDelete(k); ok {
+			task := v.(*TorrentTask)
+			task.cancelMeta()
+			task.mu.Lock()
+			task.t = nil
+			task.mu.Unlock()
+		}
+		return true
+	})
+
+	m.stopLoop()
+	m.mu.Lock()
+	if m.client != nil {
+		_ = m.client.Close()
+		m.client = nil
+	}
+	for dir, s := range m.storages { // 关闭 piece-completion DB，restore 将按需重开
+		_ = s.Close()
+		delete(m.storages, dir)
+	}
+	m.mu.Unlock()
+
+	m.mu.Lock()
+	m.quit = make(chan struct{}) // 新退出信号；老循环已绑定旧 chan，随其关闭自然退出
+	m.mu.Unlock()
+	go m.progressLoop()
+	m.restore() // 内部走 addNoLock 路径，无死锁
 }
 
 // restore 启动时扫描持久化目录重建任务表：
@@ -799,9 +866,10 @@ func (m *TorrentManager) restore() {
 			task.mu.Unlock()
 			continue
 		}
-		// 仅有 Uri（元数据未就绪即退出）：重新走磁力流程
+		// 仅有 Uri（元数据未就绪即退出）：重新走磁力流程。
+		// 用 addNoLock 而非 add：rebuild 持 addMu 调用本函数，add 重取 addMu 会死锁
 		if st.Uri != "" {
-			if _, err := m.add(st.Uri, ""); err != nil {
+			if _, err := m.addNoLock(st.Uri, ""); err != nil {
 				globalLogger.Esg(err, "restore: 重加磁力失败 %s", st.Uri)
 				deleteTorrentState(dir, st.InfoHash)
 			}

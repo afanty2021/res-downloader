@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
@@ -341,6 +342,132 @@ func TestTorrentSelectedCompletionPartial(t *testing.T) {
 	}
 }
 
+// rebuild 测试共用注意：rebuild 会 go progressLoop()，该循环每秒对活跃任务经
+// httpServerOnce.send 调 EventsEmit(appOnce.ctx)；测试二进制 appOnce 为 nil（wails ctx
+// 不存在），首个 tick 即 nil 解引用/log.Fatalf 杀掉整个测试进程（同 http_test.go 的预赋值
+// 注释）。故 rebuild 返回后必须立即 stopLoop——窗口内只剩 restore 的纯本地 IO，远短于 1s tick。
+func TestTorrentManagerRebuildKeepsTasks(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	saveDir := t.TempDir()
+	globalConfig = &Config{SaveDirectory: saveDir, TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "")
+	}
+
+	// 双文件双 piece 种子（沿用 F1/B-1 回归的 fixture 模式）：file1="aaaa"、file2="bbbb"
+	p1 := sha1.Sum([]byte("aaaa"))
+	p2 := sha1.Sum([]byte("bbbb"))
+	pieces := make([]byte, 0, len(p1)+len(p2))
+	pieces = append(pieces, p1[:]...)
+	pieces = append(pieces, p2[:]...)
+	info := metainfo.Info{
+		Name: "rebuild-files", PieceLength: 4, Pieces: pieces,
+		Files: []metainfo.FileInfo{
+			{Path: []string{"f1.bin"}, Length: 4},
+			{Path: []string{"f2.bin"}, Length: 4},
+		},
+	}
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoSha := sha1.Sum(infoBytes)
+	ihHex := metainfo.Hash(infoSha).HexString()
+
+	// 持久化一个 paused 的 .torrent 任务
+	st := torrentState{
+		Id: "rb1", InfoHash: ihHex, Name: "rebuild-files",
+		Status: TorrentStatusPaused, Selected: []int{0},
+		BaseDir: saveDir,
+	}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTorrentFile(dataDir, ihHex, metainfo.MetaInfo{InfoBytes: infoBytes}); err != nil {
+		t.Fatal(err)
+	}
+	// 持久化一个 Uri-only 磁力任务（元数据未就绪即退出的形态；伪造 infohash 无真实 peer，
+	// 恢复后停留在 metadata，断言因此确定）
+	uriState := torrentState{
+		Id: "rb2", Uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000005&dn=rebuild-uri",
+		InfoHash: "0000000000000000000000000000000000000005",
+		Status:   TorrentStatusMetadata, BaseDir: saveDir,
+	}
+	if err := saveTorrentState(dataDir, uriState); err != nil {
+		t.Fatal(err)
+	}
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.rebuild()
+	m.stopLoop() // 见函数头注释：抢在首个 1s tick 前停循环
+
+	paused := m.findByInfoHash(ihHex)
+	if paused == nil {
+		t.Fatal("rebuild 后 paused 任务应从持久化恢复入表")
+	}
+	paused.mu.Lock()
+	pausedStatus := paused.Status
+	paused.mu.Unlock()
+	if pausedStatus != TorrentStatusPaused {
+		t.Fatalf("rebuild 后 paused 任务应仍 paused, got %s", pausedStatus)
+	}
+
+	uriTask := m.findByInfoHash("0000000000000000000000000000000000000005")
+	if uriTask == nil {
+		t.Fatal("rebuild 后 Uri-only 任务应经重加恢复入表")
+	}
+	uriTask.mu.Lock()
+	uriStatus := uriTask.Status
+	uriTask.mu.Unlock()
+	if uriStatus != TorrentStatusMetadata {
+		t.Fatalf("Uri-only 任务 rebuild 后应重新进入 metadata 等待, got %s", uriStatus)
+	}
+}
+
+func TestTorrentManagerRebuildRecreatesClient(t *testing.T) {
+	// 持久化目录必须固定为一个已创建的目录：rebuild 前后各读一次 torrentPersistDir()，
+	// 若每次调用现开 t.TempDir() 会拿到两个不同目录，restore 扫描不到 rebuild 前写入的状态
+	dataDir := t.TempDir()
+	globalConfig = &Config{SaveDirectory: t.TempDir(), TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "")
+	}
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+
+	// addNoLock 触发 ensureClient 懒建（测试直接调它本身也是对 add 拆分后原子性的回归）
+	if _, err := m.addNoLock("magnet:?xt=urn:btih:0000000000000000000000000000000000000004&dn=rebuild", ""); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	clientA := m.client
+	m.mu.Unlock()
+	if clientA == nil {
+		t.Fatal("addNoLock 后应已懒建 client")
+	}
+
+	m.rebuild()
+	m.stopLoop() // 见 TestTorrentManagerRebuildKeepsTasks 函数头注释
+
+	m.mu.Lock()
+	clientB := m.client
+	m.mu.Unlock()
+	if clientB == nil {
+		t.Fatal("rebuild 后 restore 的 addNoLock 应已重建 client")
+	}
+	if clientA == clientB {
+		t.Fatal("rebuild 后 client 必须是新实例（UpstreamProxy 变更才会生效）")
+	}
+}
+
 // TestTorrentSelectFilesCancelsStickyPiecePriority 回归 B-1：DownloadAll 会把全部 piece 抬到
 // piece 级 Normal 且该优先级粘滞（有效优先级 = max(piece 级, 文件级)），仅靠 SetPriority(File)
 // 无法把未勾选文件降回 None——取消勾选形同虚设。修复在 selectFiles 设文件优先级前先
@@ -410,14 +537,22 @@ func TestTorrentSelectFilesCancelsStickyPiecePriority(t *testing.T) {
 	if err := m.selectFiles(task.Id, []int{0}); err != nil {
 		t.Fatal(err)
 	}
-	task.mu.Lock()
-	p0 := task.t.PieceState(0).Priority
-	p1Priority := task.t.PieceState(1).Priority
-	task.mu.Unlock()
-	if p1Priority != torrent.PiecePriorityNone {
-		t.Fatalf("未勾选文件的起始 piece 应为 None, got %v", p1Priority)
-	}
-	if p0 != torrent.PiecePriorityNormal {
-		t.Fatalf("勾选文件的起始 piece 应保持 Normal, got %v", p0)
+	// piece 有效优先级在异步存储完成校验（storageCompletionOk）落定前会被上游
+	// ignoreForRequests 钳为 None（piece.effectivePriority 语义），selectFiles 后立即
+	// 读取有一定概率把 p0 误读成 None（本用例在干净树上亦偶发 flaky，根因即此）。
+	// 轮询等终态落定：p0 必为 Normal（f0 文件级驱动）、p1 必为 None（B-1 修复点）
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		task.mu.Lock()
+		p0 := task.t.PieceState(0).Priority
+		p1Priority := task.t.PieceState(1).Priority
+		task.mu.Unlock()
+		if p0 == torrent.PiecePriorityNormal && p1Priority == torrent.PiecePriorityNone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("勾选文件 piece 应保持 Normal 且未勾选应为 None, got p0=%v p1=%v", p0, p1Priority)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

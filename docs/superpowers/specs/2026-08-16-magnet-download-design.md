@@ -1,7 +1,7 @@
 # 磁力链下载功能设计文档
 
 - 日期：2026-08-16
-- 状态：已定稿（一审 15 项、二审 3C+6I+7M、三审 4I+7M 修订；实现期六/七轮代码评审修订：完成判定改基于已勾选文件、selectFiles 增加 CancelPieces、restore 按 Selected 跳过 DownloadAll、error 任务可重试、代理时禁 DHT 并滤 udp tracker）
+- 状态：已定稿（一审 15 项、二审 3C+6I+7M、三审 4I+7M 修订；实现期六/七轮代码评审修订：完成判定改基于已勾选文件、selectFiles 增加 CancelPieces、restore 按 Selected 跳过 DownloadAll、error 任务可重试、代理时禁 DHT 并滤 udp tracker、客户端热重建）
 - 范围：res-downloader 新增 BitTorrent 子系统（磁力链接 + .torrent 文件下载）
 
 ## 1. 背景与动机
@@ -157,7 +157,8 @@ type TorrentTask struct {
 | `cancel(id string, removeData bool) error` | `cancelMeta()`；`t != nil` 时 `t.Drop()`；删除持久化文件；removeData 时删除数据目录——抽 `safeJoin(base, name) (string, bool)` 工具函数：`filepath.Rel` 结果为 `.`、以 `..` 开头、或 `name` 为空一律拒绝（**防路径穿越与误删整个 BaseDir**：无 dn= 的磁力在 metadata 阶段 Name 为空，`Rel` 返回 `.`，不拒绝就会 `RemoveAll(BaseDir)` 删光全部下载；anacrolix 自身存储有 `storage.ToSafeFilePath` 防护，应用自己的删除逻辑必须自校验）；校验不过跳过删除并记日志。`storage.NewFile` 布局下单/多文件数据均在 `<BaseDir>/<Name>/` 目录下，统一 `os.RemoveAll(Join(BaseDir, Name))` |
 | `files(id) ([]TorrentFileInfo, error)` | **仅 downloading/paused 受理**——`t.Files()` 在 info 到达前是 nil 解引用 panic（上游注释要求 info available first），其余状态返回 `code:0`；`t.Files()` → `[]{{Index, Path, Size, Selected}}` |
 | `selectFiles(id string, indexes []int) error` | **仅 downloading/paused 受理**（同上）；**先 `t.CancelPieces(0, t.NumPieces())`** 再逐文件 `SetPriority(Normal/None)`——`DownloadAll` 会把 piece 级优先级粘滞抬到 Normal，而有效优先级 = max(文件级, piece 级)，不清除则取消勾选无效；**拒绝空 indexes**（会存成 Selected=nil 反转为全选语义）；更新 `Selected` 并落盘状态 JSON |
-| `close()` | 关闭 ticker、client 及 storages 缓存中的全部 ClientImplCloser（`OnExit` 调用） |
+| `close()` | 关闭 ticker（经幂等的 `stopLoop()`，quit 置 nil 防与 rebuild 并发 double-close）、client 及 storages 缓存中的全部 ClientImplCloser（`OnExit` 调用） |
+| `rebuild()` | **客户端热重建**：`UpstreamProxy` 等客户端级配置变更后调用（`setConfig` 钩子异步触发），等价"重启应用"对磁力模块的效果而进程不退。全程持 `addMu` 与并发 add/二次 rebuild 串行；顺序为清任务表（`cancelMeta` 并在 `task.mu` 下置 `t=nil`，让并发 pause/cancel 收到"任务不存在"而非对已关 client 竞写，且关闭迟到 GotInfo 分支）→ `stopLoop` + 关 client/storages → 换新 quit chan 起 `progressLoop` → `restore()` 从持久化全量恢复（内部走 `addNoLock` 防死锁；连接断开、已下载数据经 piece 校验复用） |
 | `restore() error` | 启动时扫描持久化目录重建任务（见 5.2） |
 
 **元数据就绪流程**（add 的 goroutine 内）：GotInfo → **锁内复查任务仍在表且未终态**（用户已取消则直接放弃，避免与 `cancel()` 的 Drop 竞写）→ **Name 改取 `t.Name()`（info 名，不用 dn=：`SetDisplayName` 仅在 info 不可用时生效、磁盘目录用 `Info.BestName()`，沿用 dn= 会让"打开目录"/removeData 指向错误路径）并重算 SavePath**、填充 Files → `t.AddTrackers(magnet 自带 tr= + 配置列表)` → `t.DownloadAll()`（默认全选，用户随后可在弹窗中改选）→ 持久化 `.torrent` 并更新 `.json` → `send("torrentMetadata", …)` → Status→downloading。**超时 5 分钟：同样锁内复查未被取消后 `t.Drop()` 释放连接（停止 DHT/Tracker announce）→ 删除持久化 → Status→error**。
@@ -203,7 +204,7 @@ type TorrentTask struct {
 
 ### 5.5 配置（`core/config.go`）
 
-`Config` 新增字段 `TorrentTrackers string`（换行分隔的 tracker URL 列表），默认值内置约 15 条以 `udp://` 为主的公共 tracker。现有"默认值 + 缓存逐 key 合并"机制会自动为老用户的 `config.json` 补上默认值，无需迁移。`setConfig`/`getConfig` 各加一个分支；配置变更只影响之后新添加的任务。
+`Config` 新增字段 `TorrentTrackers string`（换行分隔的 tracker URL 列表），默认值内置约 15 条以 `udp://` 为主的公共 tracker。现有"默认值 + 缓存逐 key 合并"机制会自动为老用户的 `config.json` 补上默认值，无需迁移。`setConfig`/`getConfig` 各加一个分支；配置变更只影响之后新添加的任务。`UpstreamProxy` 变更时 `setConfig` 在 `proxyOnce.setTransport()` 之外异步触发磁力客户端热重建（`go initTorrentManager().rebuild()`），代理配置即时生效、无需重启应用（原需重启才能让 client 按新代理重建）。
 
 ### 5.6 前端页面（`frontend/src/views/magnet.vue`）
 

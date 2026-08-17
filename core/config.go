@@ -265,6 +265,10 @@ func (c *Config) setConfig(config Config) {
 	c.TorrentTrackers = config.TorrentTrackers
 	if oldProxy != c.UpstreamProxy || openProxy != c.OpenProxy {
 		proxyOnce.setTransport()
+		if oldProxy != c.UpstreamProxy {
+			// 磁力客户端热重建：代理配置即时生效（原需重启应用）；异步执行避免设置保存被重建阻塞
+			go initTorrentManager().rebuild()
+		}
 	}
 
 	if oldRule != c.Rule {
