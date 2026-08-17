@@ -1,7 +1,7 @@
 # 磁力链下载功能设计文档
 
 - 日期：2026-08-16
-- 状态：已定稿待确认（一审 15 项、二审 3C+6I+7M、三审 4I+7M 均已修订，2026-08-16）
+- 状态：已定稿（一审 15 项、二审 3C+6I+7M、三审 4I+7M 修订；实现期六/七轮代码评审修订：完成判定改基于已勾选文件、selectFiles 增加 CancelPieces、restore 按 Selected 跳过 DownloadAll、error 任务可重试、代理时禁 DHT 并滤 udp tracker）
 - 范围：res-downloader 新增 BitTorrent 子系统（磁力链接 + .torrent 文件下载）
 
 ## 1. 背景与动机
@@ -156,7 +156,7 @@ type TorrentTask struct {
 | `resume(id) error` | 仅 paused 状态受理；`t.AllowDataDownload()`，Status→downloading |
 | `cancel(id string, removeData bool) error` | `cancelMeta()`；`t != nil` 时 `t.Drop()`；删除持久化文件；removeData 时删除数据目录——抽 `safeJoin(base, name) (string, bool)` 工具函数：`filepath.Rel` 结果为 `.`、以 `..` 开头、或 `name` 为空一律拒绝（**防路径穿越与误删整个 BaseDir**：无 dn= 的磁力在 metadata 阶段 Name 为空，`Rel` 返回 `.`，不拒绝就会 `RemoveAll(BaseDir)` 删光全部下载；anacrolix 自身存储有 `storage.ToSafeFilePath` 防护，应用自己的删除逻辑必须自校验）；校验不过跳过删除并记日志。`storage.NewFile` 布局下单/多文件数据均在 `<BaseDir>/<Name>/` 目录下，统一 `os.RemoveAll(Join(BaseDir, Name))` |
 | `files(id) ([]TorrentFileInfo, error)` | **仅 downloading/paused 受理**——`t.Files()` 在 info 到达前是 nil 解引用 panic（上游注释要求 info available first），其余状态返回 `code:0`；`t.Files()` → `[]{{Index, Path, Size, Selected}}` |
-| `selectFiles(id string, indexes []int) error` | **仅 downloading/paused 受理**（同上）；逐文件 `SetPriority(Normal/None)`；更新 `Selected` 并落盘状态 JSON |
+| `selectFiles(id string, indexes []int) error` | **仅 downloading/paused 受理**（同上）；**先 `t.CancelPieces(0, t.NumPieces())`** 再逐文件 `SetPriority(Normal/None)`——`DownloadAll` 会把 piece 级优先级粘滞抬到 Normal，而有效优先级 = max(文件级, piece 级)，不清除则取消勾选无效；**拒绝空 indexes**（会存成 Selected=nil 反转为全选语义）；更新 `Selected` 并落盘状态 JSON |
 | `close()` | 关闭 ticker、client 及 storages 缓存中的全部 ClientImplCloser（`OnExit` 调用） |
 | `restore() error` | 启动时扫描持久化目录重建任务（见 5.2） |
 
@@ -164,9 +164,9 @@ type TorrentTask struct {
 
 **进度采集**：独立 goroutine 每秒 ticker，仅遍历 `t != nil` 的活跃任务（metadata/downloading/paused），**锁内快照字段**计算 `speed = max(0, BytesCompleted - lastBytes)`（负增量钳 0——piece 校验重算等场景 Completed 可能回退）后 `send("torrentProgress", …)`；paused 任务照发（速度为 0）；**done/error 终态任务不再轮询**（防 Drop 后使用），终态事件在状态切换那一刻发一次；metadata 阶段 `Length()==0`，Progress 直接置 0（防除零）。
 
-**完成处理**：ticker 内检测 `t.Complete().Bool()`（`Complete()` 返回 `chansync.ReadOnlyFlag` **接口**，只有 `Bool()/On()/Off()`；`IsSet()` 只在具体 `*Flag` 上，接口调用编译不过）→ 锁内置 Status=done 并**缓存最终视图字段** → 发终态事件 → 更新状态 JSON → `t.Drop()`（停止做种，数据保留磁盘）→ **置 `t = nil`**；此后 `list()` 返回缓存的终态快照。
+**完成处理**：ticker 内基于**已勾选文件**判定完成（聚合勾选文件的 `File.Length()/BytesCompleted()`；上游 `t.Length()` 与 `t.Complete()` 均不感知 piece 优先级，用作判定会让部分勾选任务永久卡在 downloading）→ 锁内置 Status=done 并**缓存最终视图字段** → 发终态事件 → 更新状态 JSON → `t.Drop()`（停止做种，数据保留磁盘）→ **置 `t = nil`**；此后 `list()` 返回缓存的终态快照。
 
-**重复添加**：`add` 前按归一化 InfoHash（`metainfo.Hash.HexString()`，base32 编码的 btih 在解析层统一转换，两种编码的同一资源命中同一条任务）查重，已存在则直接返回已有任务 Id（幂等）。
+**重复添加**：`add` 前按归一化 InfoHash（`metainfo.Hash.HexString()`，base32 编码的 btih 在解析层统一转换，两种编码的同一资源命中同一条任务）查重，已存在则直接返回已有任务 Id（幂等）；**既有任务处于 error 状态时视为可重试**——移除死任务后重新走全新添加。`add` 全程以专用互斥锁串行（闭合并发同 infohash 双任务窗口）。
 
 ### 5.2 持久化与重启恢复（`core/torrent_persist.go`）
 
@@ -175,7 +175,7 @@ type TorrentTask struct {
 - `<infohash>.torrent`：元数据就绪时 `mi := t.Metainfo()`（**值类型**，无 Bytes/WriteToFile 方法）经 `mi.Write(w io.Writer)` 写出的 bencode 文件
 - `<infohash>.json`：任务状态 `{Id, Uri, InfoHash, Name, Status, Selected, SavePath, BaseDir}`，**add 成功即写入**（metadata 阶段的磁力任务靠 Uri 恢复），此后每次状态变更时更新
 
-应用启动时 `restore()`：扫描 `.json` 条目 → 有配套 `.torrent` 的：`metainfo.LoadFromFile` 读回 + `AddTorrentOpt{InfoHash: 持久化 hex 解码（必填，缺省 panic）, InfoBytes: []byte(mi.InfoBytes), Storage: storages 缓存（按 BaseDir）}`（磁盘已有数据自动按校验复用），随即 Name 取 `t.Name()`（info 已可用，`SetDisplayName` 此时是 no-op）+ `t.AddTrackers(取回 metainfo 的 announce/announce-list + 配置列表)`——.torrent 内的 tracker 列表是磁力路径拿不到的新来源，此处添加才有意义；仅有 `Uri` 的（元数据未就绪即退出的磁力任务）：重新走磁力添加流程 → 按 `Selected` 设置文件优先级；**恢复 paused 任务：先设优先级、再 `t.DisallowDataDownload()`**——顺序反了要么恢复即开跑、要么 resume 后全部 piece 优先级为 None 永远不下；原 Status 非 paused 且非 done 的：设优先级后 `DownloadAll()` → tasks 表重建，前端页面加载时经 `/api/torrent-list` 拿到完整列表。取消任务时两个文件一并删除。
+应用启动时 `restore()`：扫描 `.json` 条目 → 有配套 `.torrent` 的：`metainfo.LoadFromFile` 读回 + `AddTorrentOpt{InfoHash: 持久化 hex 解码（必填，缺省 panic）, InfoBytes: []byte(mi.InfoBytes), Storage: storages 缓存（按 BaseDir）}`（磁盘已有数据自动按校验复用），随即 Name 取 `t.Name()`（info 已可用，`SetDisplayName` 此时是 no-op）+ `t.AddTrackers(取回 metainfo 的 announce/announce-list + 配置列表)`——.torrent 内的 tracker 列表是磁力路径拿不到的新来源，此处添加才有意义；仅有 `Uri` 的（元数据未就绪即退出的磁力任务）：重新走磁力添加流程 → 按 `Selected` 设置文件优先级；**恢复 paused 任务：先设优先级、再 `t.DisallowDataDownload()`**——顺序反了要么恢复即开跑、要么 resume 后全部 piece 优先级为 None 永远不下；原 Status 非 paused 且非 done 的：**`Selected == nil` 才 `DownloadAll()`**（有勾选时文件级 Normal 优先级已驱动下载，DownloadAll 会把全部 piece 顶回 Normal 使勾选失效）→ tasks 表重建，前端页面加载时经 `/api/torrent-list` 拿到完整列表。`<-t.GotInfo()` 带 30 秒超时（坏种子防 restore 永久卡死）。取消任务时两个文件一并删除。
 
 ### 5.3 HTTP API（8 个端点）
 
@@ -244,7 +244,7 @@ interface TorrentMetadataEvent { Id: string; Name: string; TotalSize: number; Fi
 | 重复添加同一资源 | 返回已存在任务 Id | 无重复行，前端可按返回 Id 定位既有任务行 |
 | 元数据等待期间取消 | `cancelMeta()` 终止 goroutine，清理持久化 | 任务即时从列表消失 |
 | 应用退出 | `OnExit` → `close()` 关闭 client | 下次启动 `restore()` 续传 |
-| 某文件所在磁盘写失败 | anacrolix 报错 → Status→error | 状态列红色 + 原因 |
+| 某文件所在磁盘写失败 | 上游不暴露 per-torrent 错误回调，无法观测（已知能力边界，任务表现为停滞） | 用户可取消后重试 |
 
 ## 8. 测试策略
 
@@ -263,7 +263,7 @@ interface TorrentMetadataEvent { Id: string; Name: string; TotalSize: number; Fi
 ## 9. 风险与说明
 
 1. **防火墙提示**：首次下载时 anacrolix 监听 TCP/uTP 端口，Windows 会弹防火墙授权，README 说明属正常现象。
-2. **代理局限**：`UpstreamProxy` 仅通过 `ClientConfig.HTTPProxy` 作用于 tracker 的 HTTP(S) 请求，peer 直连不走 HTTP 代理。
+2. **代理局限**：`UpstreamProxy` 仅通过 `ClientConfig.HTTPProxy` 作用于 tracker 的 HTTP(S) 请求，peer 直连不走 HTTP 代理；**配置了代理时禁用 DHT 并过滤配置中的 `udp://` tracker**（二者走 UDP 不经代理、会泄露真实 IP）。监听随机端口（`ListenPort: 0`）且禁用 UPnP 自动打洞（`NoDefaultPortForwarding`）。
 3. **国内连通性**：DHT 默认引导节点可能不可达，靠内置 + 用户自定义 tracker 列表缓解；无法保证所有磁力都能获取到元数据（BT 网络固有特性）。
 4. **体积与编译时间**：anacrolix 依赖树较大，二进制体积与构建时间上升。
 5. **Go 版本**：`go.mod` 的 `go` 指令与 toolchain 需升至 1.24（anacrolix/torrent v1.61.0 的 go.mod 声明 `go 1.24.0`；GOTOOLCHAIN=auto 会自动下载 1.24 工具链，仍应显式升级固定版本）；`wails build` 流程不受影响。
