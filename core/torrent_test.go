@@ -591,6 +591,104 @@ func TestTorrentSelectFilesCancelsStickyPiecePriority(t *testing.T) {
 	}
 }
 
+// TestRestoreUriOnlyTransientFailureKeepsState 回归九评 F2：Uri-only 任务重加失败（瞬态：
+// 下载目录为空/暂不可用、client 创建失败等）必须保留状态文件。旧代码删除后继续——
+// restore 期间 client 级故障持续时会连环删光全部 Uri-only 状态，把"暂时加不回来"
+// 升级成"永久丢失任务条目"，且热重建使该路径在运行期可达。
+func TestRestoreUriOnlyTransientFailureKeepsState(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	// SaveDirectory 为空 → addNoLock 必失败（瞬态错误的最简形态）
+	globalConfig = &Config{SaveDirectory: "", TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "")
+	}
+
+	ihHex := "2222222222222222222222222222222222222222"
+	st := torrentState{
+		Id: "keep1", Uri: "magnet:?xt=urn:btih:" + ihHex + "&dn=keep",
+		InfoHash: ihHex, Status: TorrentStatusMetadata,
+	}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.restore()
+
+	if _, ok := loadTorrentState(dataDir, ihHex); !ok {
+		t.Fatal("瞬态失败后状态文件必须保留（下次启动/热重建自动重试）")
+	}
+}
+
+// TestRestoreCorruptTorrentDropped 回归九评 F3：.torrent 信封可解析但 info bytes 过不了
+// 校验（bencode 反序列化或 validateInfo，如 pieces 长度非 20 倍数——旧版非原子写遗留的
+// 损坏形态）时，AddTorrentOpt 静默丢弃 setInfoBytesLocked 的错误（client.go 不接其 err），
+// GotInfo 永不关闭——旧代码超时分支只 continue 不 Drop，坏种子成为永久驻留 client 的
+// 僵尸 torrent（继续 announce、无任务行不可取消），且每次启动/热重建都串行白等一轮超时。
+// 注意 v1-only infohash 与 info bytes 不符在 hashInfoBytes 中不报错（嵌套 if 落空返回
+// nil，info 照设）——构造损坏必须走 validateInfo 失败路径。
+func TestRestoreCorruptTorrentDropped(t *testing.T) {
+	dataDir := t.TempDir()
+	oldDir := torrentPersistDir
+	torrentPersistDir = func() string { return dataDir }
+	defer func() { torrentPersistDir = oldDir }()
+	saveDir := t.TempDir()
+	globalConfig = &Config{SaveDirectory: saveDir, TorrentTrackers: ""}
+	if globalLogger == nil {
+		globalLogger = NewLogger(false, "")
+	}
+
+	// 坏种子：字段类型均合法（bencode 反序列化通过），但 pieces 5 字节非 20 倍数 →
+	// validateInfo 报 "pieces has invalid length" → setInfo 失败 → info 永不就绪
+	badInfo := metainfo.Info{Name: "bad-files", Length: 4, PieceLength: 4, Pieces: []byte("xxxxx")}
+	badInfoBytes, err := bencode.Marshal(badInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoSha := sha1.Sum(badInfoBytes)
+	ihHex := metainfo.Hash(infoSha).HexString() // 用坏 info 的真实哈希，键名与内容自洽
+	st := torrentState{Id: "bad1", InfoHash: ihHex, Status: TorrentStatusDownloading, BaseDir: saveDir}
+	if err := saveTorrentState(dataDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTorrentFile(dataDir, ihHex, metainfo.MetaInfo{InfoBytes: badInfoBytes}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTimeout := restoreGotInfoTimeout
+	restoreGotInfoTimeout = 200 * time.Millisecond
+	defer func() { restoreGotInfoTimeout = oldTimeout }()
+
+	m := initTorrentManagerForTest()
+	defer m.close()
+	m.restore()
+
+	// 持久化已删（否则下次启动/热重建再白等一轮超时）
+	if _, ok := loadTorrentState(dataDir, ihHex); ok {
+		t.Fatal("确定性损坏的种子状态应被删除")
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, ihHex+".torrent")); !os.IsNotExist(err) {
+		t.Fatal("确定性损坏的 .torrent 应被删除")
+	}
+	// 僵尸 torrent 已 Drop（client 内不残留、不可见不可取消的问题源头已消除）
+	m.mu.Lock()
+	cl := m.client
+	m.mu.Unlock()
+	if cl == nil {
+		t.Fatal("restore 应已建 client")
+	}
+	if n := len(cl.Torrents()); n != 0 {
+		t.Fatalf("坏种子必须 Drop，client 内不应残留 torrent, got %d", n)
+	}
+	if m.findByInfoHash(ihHex) != nil {
+		t.Fatal("坏种子不应入表")
+	}
+}
+
 // buildTwoFileTorrent 离线构造双文件双 piece 最小种子（file1="aaaa"→piece0、file2="bbbb"→piece1，
 // PieceLength=4 使文件与 piece 一一对应），返回 infoBytes 与 infohash hex。八评重建系列测试共用。
 func buildTwoFileTorrent(t *testing.T, name string) (infoBytes []byte, ihHex string) {

@@ -103,6 +103,11 @@ const (
 	torrentMetadataEvent   = "torrentMetadata"
 )
 
+// restoreGotInfoTimeout 是 restore 对 .torrent 任务的 GotInfo 等待上限；变量化便于测试
+// 缩短（九评 F3 用例）。InfoBytes 由 AddTorrentOpt 同步校验，合法时返回前 GotInfo 已
+// 关闭，超时即确定性损坏——30s 只是宽裕的兜底
+var restoreGotInfoTimeout = 30 * time.Second
+
 // torrentManagerOnce 的 var 声明加进 app.go 的 var 块（与 appOnce/resourceOnce/httpServerOnce
 // 等其他单例变量并列，仓库惯例——它们都在 app.go 声明、各自文件里 init）；
 // initTorrentManager / newTorrentManager 放 torrent.go，风格同 resource.go 的 nil 检查赋值（不用 sync.Once）
@@ -887,12 +892,19 @@ func (m *TorrentManager) restore() {
 			if len(trackers) > 0 {
 				t.AddTrackers(trackers)
 			}
-			// InfoBytes 已提供时 GotInfo 通常立即返回，但仍要防坏种子把单 goroutine 的
-			// restore 永久卡死——后续任务会全部丢失
+			// 超时分支 = 种子确定性损坏：InfoBytes 由 AddTorrentOpt 同步校验（bencode 反序列化
+			// 与 validateInfo，如 pieces 长度非 20 倍数），合法则返回前 GotInfo 已关闭；损坏时
+			// 校验错误被上游丢弃（client.go AddTorrentOpt 不接 setInfoBytesLocked 的 err），info
+			// 永不就绪。必须 Drop——否则该 torrent 永久驻留 client，继续 DHT/tracker announce，
+			// 无任务行、用户不可见不可取消（僵尸）；同时删除持久化——该 .torrent 永远恢复不出来，
+			// 留着只会让每次启动/热重建都在 addMu 下串行白等一轮超时（九评 F3）。
+			// 磁盘上已下载的数据不受影响
 			select {
 			case <-t.GotInfo():
-			case <-time.After(30 * time.Second):
-				globalLogger.Esg(errors.New(st.InfoHash), "restore: GotInfo 超时（种子可能损坏）")
+			case <-time.After(restoreGotInfoTimeout):
+				globalLogger.Esg(errors.New(st.InfoHash), "restore: GotInfo 超时（种子损坏，丢弃持久化）")
+				t.Drop()
+				deleteTorrentState(dir, st.InfoHash)
 				continue
 			}
 
@@ -942,8 +954,12 @@ func (m *TorrentManager) restore() {
 		// 用 addNoLock 而非 add：rebuild 持 addMu 调用本函数，add 重取 addMu 会死锁
 		if st.Uri != "" {
 			if _, err := m.addNoLock(st.Uri, ""); err != nil {
-				globalLogger.Esg(err, "restore: 重加磁力失败 %s", st.Uri)
-				deleteTorrentState(dir, st.InfoHash)
+				// 重加失败几乎都是瞬态（下载目录暂不可用、client 创建失败），与 .torrent 路径的
+				// storageFor 失败同级：保留状态，下次启动/热重建自动重试；旧代码删除后继续，
+				// client 级故障持续期间会连环删光全部 Uri-only 状态——把"暂时加不回来"升级成
+				// "永久丢失任务条目"（九评 F2）。Uri 均在 add 时经 ParseMagnetUri 校验，不存在
+				// "永久非法"形态，重试不会无限失败在同一份坏输入上
+				globalLogger.Esg(err, "restore: 重加磁力失败（保留状态待下次恢复重试） %s", st.Uri)
 			}
 		} else {
 			// .torrent 加载失败且 Uri 为空：任务在此被静默丢弃，不留日志则完全无迹可循（评审 F3）
