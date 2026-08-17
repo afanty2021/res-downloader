@@ -97,7 +97,10 @@ type TorrentManager struct {
 	// addMu 闭合并发添加同 infohash 双任务的 check-then-act 窗口（findByInfoHash 判存与
 	// tasks.Store 之间）；锁序恒为 addMu → m.mu → task.mu 单向，任何路径不得反向获取
 	addMu sync.Mutex
-	quit  chan struct{}
+	// closed 由 m.mu 保护：OnExit 的 close() 置位后 rebuild 不得复活管理器
+	// （换新 quit chan 重起进度循环、重开 client、经 restore 拉回任务）
+	closed bool
+	quit   chan struct{}
 }
 
 type TorrentTask struct {
@@ -139,7 +142,13 @@ type TorrentFileInfo struct {
 	Selected bool   `json:"Selected"`
 }
 
+// torrentManagerInitMu 防 config.go 的 rebuild 触发（setConfig 改 UpstreamProxy）与
+// Startup 首调并发进入 check-then-act 窗口（torrentManagerOnce 的读-判-写非原子）建出双实例
+var torrentManagerInitMu sync.Mutex
+
 func initTorrentManager() *TorrentManager {
+	torrentManagerInitMu.Lock()
+	defer torrentManagerInitMu.Unlock()
 	if torrentManagerOnce == nil {
 		torrentManagerOnce = newTorrentManager()
 		go torrentManagerOnce.progressLoop() // Task 6 实现
@@ -284,20 +293,29 @@ func (m *TorrentManager) addNoLock(uri, filePath string) (string, error) {
 	if err := m.ensureClient(); err != nil {
 		return "", fmt.Errorf("创建下载客户端失败: %v", err)
 	}
+	// m.mu 下捕获 client 局部引用：正常路径调用方已持 addMu（与 rebuild/close 串行兜底），
+	// 此处是给未来无锁调用方的纵深防御——裸读 m.client 撞上 rebuild/close 置 nil 是
+	// nil 解引用 panic，会杀死整个 wails 进程
+	m.mu.Lock()
+	client := m.client
+	m.mu.Unlock()
+	if client == nil {
+		return "", errors.New("下载客户端已关闭")
+	}
 	st, err := m.storageFor(baseDir)
 	if err != nil {
 		return "", err
 	}
 
 	opts := torrent.AddTorrentOpts{ // 该结构体无 Trackers/DisplayName 字段
-		InfoHash: infoHash, // metainfo.Hash 是 infohash.T 的类型别名，直接赋值
+		InfoHash: infoHash, // metainfo.Hash 是 infohash.T 的类型别名，直接赋
 		Storage:  st,
 	}
 	if infoBytes != nil {
 		opts.InfoBytes = infoBytes
 	}
 	// AddTorrentOpt 实际签名返回 (t *Torrent, new bool) 两个值、无 error（v1.61.0，勿写三返回值）
-	t, isNew := m.client.AddTorrentOpt(opts)
+	t, isNew := client.AddTorrentOpt(opts)
 	if !isNew {
 		// 合并入 client 内既有 torrent：加固 findByInfoHash 的 check-then-act 并发窗口
 		if old := m.findByInfoHash(ihKey); old != nil {
@@ -701,6 +719,14 @@ func (m *TorrentManager) stopLoop() {
 }
 
 func (m *TorrentManager) close() {
+	// 全程持 addMu：与 add/startupRestore/rebuild 串行，防关闭进行中（client 置 nil 前）
+	// 被塞进新任务或被 rebuild 交错；锁序保持 addMu → m.mu → task.mu 单向
+	m.addMu.Lock()
+	defer m.addMu.Unlock()
+
+	m.mu.Lock()
+	m.closed = true // rebuild 的哨兵：OnExit 后不得复活管理器
+	m.mu.Unlock()
 	m.stopLoop()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -725,12 +751,21 @@ func (m *TorrentManager) close() {
 	}
 }
 
-// rebuild 热重建磁力客户端：UpstreamProxy 等客户端级配置变更后调用，
+// rebuild 热重建磁力客户端：UpstreamProxy 配置变更后调用（当前仅此一项触发），
 // 等价"重启应用"对磁力模块的效果（进程不退、其它功能不受影响）。
 // 任务先清表、client 关闭后由 restore 从持久化全量恢复（连接断开、已下载数据经校验复用）。
 func (m *TorrentManager) rebuild() {
-	m.addMu.Lock() // 与并发 add/二次 rebuild 串行
+	m.addMu.Lock() // 与并发 add/startupRestore/二次 rebuild/close 串行
 	defer m.addMu.Unlock()
+
+	// OnExit 已 close：不得复活管理器（换新 quit chan 重起进度循环、重开 client、
+	// 经 restore 拉回任务——退出途中拉起的 goroutine/连接会泄漏到进程结束）
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
 
 	// 清任务表：先于关 client，让并发 pause/cancel 收到"任务不存在"而非对已关 client 竞写。
 	// 不逐任务 Drop——client.Close 统一回收；cancelMeta 终止元数据等待 goroutine。
@@ -765,6 +800,15 @@ func (m *TorrentManager) rebuild() {
 	m.mu.Unlock()
 	go m.progressLoop()
 	m.restore() // 内部走 addNoLock 路径，无死锁
+}
+
+// startupRestore 启动恢复：先取 addMu 再 restore，与 rebuild（改 UpstreamProxy 触发）串行——
+// 不串行时启动恢复会撞进 rebuild 的拆除窗口：轻则任务被加进已 Close 的死 client（僵尸任务，
+// GotInfo 照常但永不传输），重则裸读 m.client 撞上置 nil 直接 panic 杀死整个 wails 进程
+func (m *TorrentManager) startupRestore() {
+	m.addMu.Lock()
+	defer m.addMu.Unlock()
+	m.restore()
 }
 
 // restore 启动时扫描持久化目录重建任务表：
@@ -803,8 +847,18 @@ func (m *TorrentManager) restore() {
 				globalLogger.Esg(err, "restore: 存储目录失败")
 				continue
 			}
+			// 与 addNoLock 同因：m.mu 下捕获 client 局部引用，防无锁调用方撞上
+			// rebuild/close 拆 client 的 nil 解引用（启动路径由 startupRestore 持
+			// addMu 串行兜底，此处为纵深防御）
+			m.mu.Lock()
+			client := m.client
+			m.mu.Unlock()
+			if client == nil {
+				globalLogger.Esg(errors.New(st.InfoHash), "restore: client 已被拆除，跳过任务")
+				continue
+			}
 			// AddTorrentOpt 实际签名返回 (t, new) 两个值、无 error（v1.61.0，勿写三返回值）
-			t, _ := m.client.AddTorrentOpt(torrent.AddTorrentOpts{
+			t, _ := client.AddTorrentOpt(torrent.AddTorrentOpts{
 				InfoHash:  ih, // 必填
 				InfoBytes: []byte(mi.InfoBytes),
 				Storage:   store,

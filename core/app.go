@@ -130,7 +130,11 @@ ILKEQKmPPzKs7kp/7Nz+2cT3
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 	go httpServerOnce.run()
-	go initTorrentManager().restore() // ctx 已就绪，事件发送安全（不能放 GetApp：彼时 appOnce.ctx 为 nil，done 分支 EventsEmit(nil ctx) 会被 wails log.Fatalf 杀进程）
+	// startupRestore 持 addMu 与 rebuild（改 UpstreamProxy 触发）串行：启动恢复撞进重建的
+	// 拆除窗口会把任务加进已 Close 的死 client（僵尸任务）甚至 panic 杀进程。
+	// ctx 已就绪，事件发送安全（不能放 GetApp：彼时 appOnce.ctx 为 nil，done 分支
+	// EventsEmit(nil ctx) 会被 wails log.Fatalf 杀进程）
+	go initTorrentManager().startupRestore()
 }
 
 func (a *App) OnExit() {

@@ -109,6 +109,11 @@ func (h *HttpServer) preview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HttpServer) send(t string, data interface{}) {
+	// appOnce/ctx 未就绪时静默丢弃（测试二进制无 wails 运行时；生产中 Startup 先于一切
+	// 事件发送）：EventsEmit 对 nil/非 wails ctx 会 nil 解引用或 log.Fatalf，杀死整个进程
+	if appOnce == nil || appOnce.ctx == nil {
+		return
+	}
 	jsonData, err := json.Marshal(map[string]interface{}{
 		"type": t,
 		"data": data,
