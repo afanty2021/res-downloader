@@ -1,7 +1,7 @@
 # 磁力链下载功能设计文档
 
 - 日期：2026-08-16
-- 状态：已定稿（一审 15 项、二审 3C+6I+7M、三审 4I+7M 修订；实现期六/七轮代码评审修订：完成判定改基于已勾选文件、selectFiles 增加 CancelPieces、restore 按 Selected 跳过 DownloadAll、error 任务可重试、代理时禁 DHT 并滤 udp tracker、客户端热重建）
+- 状态：已定稿（一审 15 项、二审 3C+6I+7M、三审 4I+7M 修订；实现期六/七轮代码评审修订：完成判定改基于已勾选文件、selectFiles 增加 CancelPieces、restore 按 Selected 跳过 DownloadAll、error 任务可重试、代理时禁 DHT 并滤 udp tracker、客户端热重建；九评修订：/api/* 增加浏览器 Origin 门控（热重建使无鉴权 set-config 的攻击面即时化）、代理判定统一 torrentProxied()、restore 瞬态失败保留状态、坏种子超时 Drop+删持久化、兜底存储目录与下载目录隔离防 piece-completion DB 双开）
 - 范围：res-downloader 新增 BitTorrent 子系统（磁力链接 + .torrent 文件下载）
 
 ## 1. 背景与动机
