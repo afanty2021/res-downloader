@@ -30,7 +30,7 @@ func (l *Logger) Err(err error) {
 }
 
 func (l *Logger) Esg(err error, format string, v ...interface{}) {
-	l.Error().Stack().Err(err).Msgf(fmt.Sprintf(format, v...))
+	l.Error().Stack().Err(err).Msgf("%s", fmt.Sprintf(format, v...))
 }
 
 // NewLogger create a new logger

@@ -79,6 +79,11 @@
 
 - 推荐使用 [OBS](https://obsproject.com/) 进行录制（教程请百度）
 
+### 🧲 磁力下载说明
+
+- 首次使用磁力下载时，系统可能弹出防火墙授权提示（BitTorrent 需要监听端口），属正常现象，允许即可
+- 下载中的文件以 `.part` 后缀保存，下载完成后会自动去除后缀完成改名
+
 ### 🐢 下载慢、大文件失败？
 
 - 推荐工具：
@@ -111,3 +116,16 @@
 
 > 本软件仅供学习与研究用途，禁止用于任何商业或违法用途。  
 如因此产生的任何法律责任，概与作者无关！
+
+## 🛠️ 从源码构建
+
+- 环境要求：Go ≥ 1.24、Node.js、Wails CLI（`go install github.com/wailsapp/wails/v2/cmd/wails@latest`）
+- 已知问题：Wails CLI v2.12.0 在 Go 1.24 下执行 `wails build` 会因上游 x/tools 与 UTType framework 两个问题失败（升级 Wails v2.13+ 可解）。临时绕过——直接编译：
+
+```bash
+go build -tags "desktop,production" -ldflags "-extldflags '-framework UniformTypeIdentifiers'"
+```
+
+## 开源声明
+
+- [anacrolix/torrent](https://github.com/anacrolix/torrent)（MPL-2.0）—— 磁力链接下载核心

@@ -30,14 +30,15 @@ type App struct {
 }
 
 var (
-	appOnce        *App
-	globalConfig   *Config
-	globalLogger   *Logger
-	resourceOnce   *Resource
-	systemOnce     *SystemSetup
-	proxyOnce      *Proxy
-	httpServerOnce *HttpServer
-	ruleOnce       *RuleSet
+	appOnce            *App
+	globalConfig       *Config
+	globalLogger       *Logger
+	resourceOnce       *Resource
+	systemOnce         *SystemSetup
+	proxyOnce          *Proxy
+	httpServerOnce     *HttpServer
+	ruleOnce           *RuleSet
+	torrentManagerOnce *TorrentManager
 )
 
 func GetApp(assets embed.FS, wjs string) *App {
@@ -129,9 +130,15 @@ ILKEQKmPPzKs7kp/7Nz+2cT3
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 	go httpServerOnce.run()
+	// startupRestore 持 addMu 与 rebuild（改 UpstreamProxy 触发）串行：启动恢复撞进重建的
+	// 拆除窗口会把任务加进已 Close 的死 client（僵尸任务）甚至 panic 杀进程。
+	// ctx 已就绪，事件发送安全（不能放 GetApp：彼时 appOnce.ctx 为 nil，done 分支
+	// EventsEmit(nil ctx) 会被 wails log.Fatalf 杀进程）
+	go initTorrentManager().startupRestore()
 }
 
 func (a *App) OnExit() {
+	initTorrentManager().close()
 	a.UnsetSystemProxy()
 	globalLogger.Close()
 	if appOnce.IsReset {
@@ -143,7 +150,7 @@ func (a *App) OnExit() {
 func (a *App) installCert() (string, error) {
 	out, err := systemOnce.installCert()
 	if err != nil {
-		globalLogger.Esg(err, out)
+		globalLogger.Esg(err, "%s", out)
 		return out, err
 	} else {
 		if err := a.lock(); err != nil {

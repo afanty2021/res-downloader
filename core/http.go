@@ -109,6 +109,11 @@ func (h *HttpServer) preview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HttpServer) send(t string, data interface{}) {
+	// appOnce/ctx 未就绪时静默丢弃（测试二进制无 wails 运行时；生产中 Startup 先于一切
+	// 事件发送）：EventsEmit 对 nil/非 wails ctx 会 nil 解引用或 log.Fatalf，杀死整个进程
+	if appOnce == nil || appOnce.ctx == nil {
+		return
+	}
 	jsonData, err := json.Marshal(map[string]interface{}{
 		"type": t,
 		"data": data,
@@ -384,6 +389,120 @@ func (h *HttpServer) wxFileDecode(w http.ResponseWriter, r *http.Request) {
 	h.success(w, respData{
 		"save_path": savePath,
 	})
+}
+
+func (h *HttpServer) torrentAdd(w http.ResponseWriter, r *http.Request) {
+	var data struct {
+		Uri      string `json:"uri"`
+		FilePath string `json:"filePath"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	id, err := initTorrentManager().add(data.Uri, data.FilePath)
+	if err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	h.success(w, respData{"id": id})
+}
+
+func (h *HttpServer) openTorrentFileDialog(w http.ResponseWriter, r *http.Request) {
+	// 现有 /api/open-file 过滤器硬编码 *.mp4，选不了 .torrent，须专用端点
+	filePath, err := runtime.OpenFileDialog(appOnce.ctx, runtime.OpenDialogOptions{
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Torrent (*.torrent)", Pattern: "*.torrent"},
+		},
+		Title: "Select a torrent file",
+	})
+	if err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	h.success(w, respData{"file": filePath})
+}
+
+func (h *HttpServer) torrentList(w http.ResponseWriter, r *http.Request) {
+	h.success(w, respData{"list": initTorrentManager().list()})
+}
+
+func (h *HttpServer) torrentPause(w http.ResponseWriter, r *http.Request) {
+	var data struct {
+		Id string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data.Id == "" {
+		h.error(w, "参数错误")
+		return
+	}
+	if err := initTorrentManager().pause(data.Id); err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	h.success(w)
+}
+
+func (h *HttpServer) torrentResume(w http.ResponseWriter, r *http.Request) {
+	var data struct {
+		Id string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data.Id == "" {
+		h.error(w, "参数错误")
+		return
+	}
+	if err := initTorrentManager().resume(data.Id); err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	h.success(w)
+}
+
+func (h *HttpServer) torrentCancel(w http.ResponseWriter, r *http.Request) {
+	var data struct {
+		Id         string `json:"id"`
+		RemoveData bool   `json:"removeData"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data.Id == "" {
+		h.error(w, "参数错误")
+		return
+	}
+	if err := initTorrentManager().cancel(data.Id, data.RemoveData); err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	h.success(w)
+}
+
+func (h *HttpServer) torrentFiles(w http.ResponseWriter, r *http.Request) {
+	var data struct {
+		Id string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data.Id == "" {
+		h.error(w, "参数错误")
+		return
+	}
+	files, err := initTorrentManager().files(data.Id)
+	if err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	h.success(w, respData{"files": files})
+}
+
+func (h *HttpServer) torrentSelect(w http.ResponseWriter, r *http.Request) {
+	var data struct {
+		Id      string `json:"id"`
+		Indexes []int  `json:"indexes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data.Id == "" {
+		h.error(w, "参数错误")
+		return
+	}
+	if err := initTorrentManager().selectFiles(data.Id, data.Indexes); err != nil {
+		h.error(w, err.Error())
+		return
+	}
+	h.success(w)
 }
 
 func (h *HttpServer) batchExport(w http.ResponseWriter, r *http.Request) {

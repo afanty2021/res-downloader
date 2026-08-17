@@ -17,27 +17,28 @@ type MimeInfo struct {
 
 // Config struct
 type Config struct {
-	storage       *Storage
-	Theme         string              `json:"Theme"`
-	Locale        string              `json:"Locale"`
-	Host          string              `json:"Host"`
-	Port          string              `json:"Port"`
-	Quality       int                 `json:"Quality"`
-	SaveDirectory string              `json:"SaveDirectory"`
-	FilenameLen   int                 `json:"FilenameLen"`
-	FilenameTime  bool                `json:"FilenameTime"`
-	UpstreamProxy string              `json:"UpstreamProxy"`
-	OpenProxy     bool                `json:"OpenProxy"`
-	DownloadProxy bool                `json:"DownloadProxy"`
-	AutoProxy     bool                `json:"AutoProxy"`
-	WxAction      bool                `json:"WxAction"`
-	TaskNumber    int                 `json:"TaskNumber"`
-	DownNumber    int                 `json:"DownNumber"`
-	UserAgent     string              `json:"UserAgent"`
-	UseHeaders    string              `json:"UseHeaders"`
-	InsertTail    bool                `json:"InsertTail"`
-	MimeMap       map[string]MimeInfo `json:"MimeMap"`
-	Rule          string              `json:"Rule"`
+	storage         *Storage
+	Theme           string              `json:"Theme"`
+	Locale          string              `json:"Locale"`
+	Host            string              `json:"Host"`
+	Port            string              `json:"Port"`
+	Quality         int                 `json:"Quality"`
+	SaveDirectory   string              `json:"SaveDirectory"`
+	FilenameLen     int                 `json:"FilenameLen"`
+	FilenameTime    bool                `json:"FilenameTime"`
+	UpstreamProxy   string              `json:"UpstreamProxy"`
+	OpenProxy       bool                `json:"OpenProxy"`
+	DownloadProxy   bool                `json:"DownloadProxy"`
+	AutoProxy       bool                `json:"AutoProxy"`
+	WxAction        bool                `json:"WxAction"`
+	TaskNumber      int                 `json:"TaskNumber"`
+	DownNumber      int                 `json:"DownNumber"`
+	UserAgent       string              `json:"UserAgent"`
+	UseHeaders      string              `json:"UseHeaders"`
+	InsertTail      bool                `json:"InsertTail"`
+	MimeMap         map[string]MimeInfo `json:"MimeMap"`
+	Rule            string              `json:"Rule"`
+	TorrentTrackers string              `json:"TorrentTrackers"`
 }
 
 var (
@@ -50,26 +51,27 @@ func initConfig() *Config {
 	}
 
 	defaultConfig := &Config{
-		Theme:         "lightTheme",
-		Locale:        "zh",
-		Host:          "127.0.0.1",
-		Port:          "8899",
-		Quality:       0,
-		SaveDirectory: getDefaultDownloadDir(),
-		FilenameLen:   0,
-		FilenameTime:  true,
-		UpstreamProxy: "",
-		OpenProxy:     false,
-		DownloadProxy: false,
-		AutoProxy:     false,
-		WxAction:      true,
-		TaskNumber:    runtime.NumCPU() * 2,
-		DownNumber:    3,
-		UserAgent:     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
-		UseHeaders:    "default",
-		InsertTail:    true,
-		MimeMap:       getDefaultMimeMap(),
-		Rule:          "*",
+		Theme:           "lightTheme",
+		Locale:          "zh",
+		Host:            "127.0.0.1",
+		Port:            "8899",
+		Quality:         0,
+		SaveDirectory:   getDefaultDownloadDir(),
+		FilenameLen:     0,
+		FilenameTime:    true,
+		UpstreamProxy:   "",
+		OpenProxy:       false,
+		DownloadProxy:   false,
+		AutoProxy:       false,
+		WxAction:        true,
+		TaskNumber:      runtime.NumCPU() * 2,
+		DownNumber:      3,
+		UserAgent:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+		UseHeaders:      "default",
+		InsertTail:      true,
+		MimeMap:         getDefaultMimeMap(),
+		Rule:            "*",
+		TorrentTrackers: getDefaultTorrentTrackers(),
 	}
 
 	rawDefaults, err := json.Marshal(defaultConfig)
@@ -180,6 +182,37 @@ func getDefaultMimeMap() map[string]MimeInfo {
 	}
 }
 
+func getDefaultTorrentTrackers() string {
+	return strings.Join([]string{
+		"udp://tracker.opentrackr.org:1337/announce",
+		"udp://open.tracker.cl:1337/announce",
+		"udp://open.demonii.com:1337/announce",
+		"udp://exodus.desync.com:6969/announce",
+		"udp://tracker.torrent.eu.org:451/announce",
+		"udp://open.stealth.si:80/announce",
+		"udp://tracker.moeking.me:6969/announce",
+		"udp://tracker.dler.org:6969/announce",
+		"udp://ipv4.tracker.harry.lu:80/announce",
+		"udp://tracker.tiny-vps.com:6969/announce",
+		"udp://9.rarbg.com:2810/announce",
+		"udp://tracker.cyberia.is:6969/announce",
+		"udp://opentracker.i2p.rocks:6969/announce",
+		"udp://tracker.internetwarriors.net:1337/announce",
+		"udp://bt1.archive.org:6969/announce",
+		// HTTP(TCP) tracker：ISP 干扰 UDP 或配置了代理（UDP 被过滤）时的备用发现路径，2026-08 实测可达
+		"http://tracker.dler.org:6969/announce",
+		"http://tracker.dler.com:6969/announce",
+		"http://tracker.zhuqiy.com:80/announce",
+		"http://tracker.opentrackr.org:1337/announce",
+		"http://tracker.qu.ax:6969/announce",
+		"http://tracker.renfei.net:8080/announce",
+		"http://tracker.moxing.party:6969/announce",
+		"http://tracker.xiaoduola.xyz:6969/announce",
+		"http://tr.kxmp.cf:80/announce",
+		"http://tracker.sbsub.com:2710/announce",
+	}, "\n")
+}
+
 func getDefaultDownloadDir() string {
 	usr, err := user.Current()
 	if err != nil {
@@ -229,8 +262,13 @@ func (c *Config) setConfig(config Config) {
 	c.UseHeaders = config.UseHeaders
 	c.InsertTail = config.InsertTail
 	c.Rule = config.Rule
+	c.TorrentTrackers = config.TorrentTrackers
 	if oldProxy != c.UpstreamProxy || openProxy != c.OpenProxy {
 		proxyOnce.setTransport()
+		if oldProxy != c.UpstreamProxy {
+			// 磁力客户端热重建：代理配置即时生效（原需重启应用）；异步执行避免设置保存被重建阻塞
+			go initTorrentManager().rebuild()
+		}
 	}
 
 	if oldRule != c.Rule {
@@ -294,6 +332,8 @@ func (c *Config) getConfig(key string) interface{} {
 		return c.MimeMap
 	case "Rule":
 		return c.Rule
+	case "TorrentTrackers":
+		return c.TorrentTrackers
 	default:
 		return nil
 	}

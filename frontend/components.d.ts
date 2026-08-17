@@ -51,5 +51,6 @@ declare module 'vue' {
     ShowLoading: typeof import('./src/components/ShowLoading.vue')['default']
     ShowOrEdit: typeof import('./src/components/ShowOrEdit.vue')['default']
     Sider: typeof import('./src/components/layout/Sider.vue')['default']
+    TorrentFilesModal: typeof import('./src/components/TorrentFilesModal.vue')['default']
   }
 }

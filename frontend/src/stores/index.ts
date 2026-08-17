@@ -34,7 +34,8 @@ export const useIndexStore = defineStore("index-store", () => {
         UseHeaders: "",
         InsertTail: true,
         MimeMap: {},
-        Rule: "*"
+        Rule: "*",
+        TorrentTrackers: ""
     })
 
     const envInfo = ref({
