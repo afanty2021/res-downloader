@@ -108,6 +108,15 @@ Its working principle is similar to tools like Fiddler, Charles, or browser DevT
 Commercial or illegal use is strictly prohibited.  
 The author is not responsible for any consequences arising from misuse.
 
+## 🛠️ Building from Source
+
+- Requirements: Go ≥ 1.24, Node.js, Wails CLI (`go install github.com/wailsapp/wails/v2/cmd/wails@latest`)
+- Known issue: Wails CLI v2.12.0 fails under Go 1.24 (`wails build`) due to two upstream problems (x/tools gcimporter, missing UTType framework); upgrading to Wails v2.13+ resolves them. Workaround — build directly:
+
+```bash
+go build -tags "desktop,production" -ldflags "-extldflags '-framework UniformTypeIdentifiers'"
+```
+
 ## Open Source Notice
 
 - [anacrolix/torrent](https://github.com/anacrolix/torrent) (MPL-2.0) — Core engine for magnet link downloads

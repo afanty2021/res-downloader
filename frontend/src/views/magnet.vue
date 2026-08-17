@@ -17,7 +17,7 @@
 </template>
 
 <script lang="ts" setup>
-import {computed, h, onMounted, ref} from "vue"
+import {computed, h, onActivated, onMounted, ref} from "vue"
 import {useI18n} from "vue-i18n"
 import {NButton, NDataTable, NInput, NPopconfirm, NProgress, NSpace, NTag, NCheckbox, NTooltip} from "naive-ui"
 import type {DataTableColumns} from "naive-ui"
@@ -227,7 +227,7 @@ const columns = computed<DataTableColumns<appType.TorrentTaskView>>(() => [
   },
 ])
 
-onMounted(() => {
+const fetchList = () => {
   appApi.torrentList().then((res) => {
     if (res.code === 1 && Array.isArray(res.data.list)) {
       tasks.value = res.data.list
@@ -235,7 +235,15 @@ onMounted(() => {
       window.$message?.error(res.message)
     }
   })
+}
+
+onMounted(() => {
+  fetchList()
   eventStore.addHandle({type: "torrentProgress", event: onProgress})
   eventStore.addHandle({type: "torrentMetadata", event: onMetadata})
 })
+
+// keepAlive 页面重新激活时全量重拉：热重建会替换 Uri-only 任务的 Id（旧行变幽灵），
+// 且 rebuild 期间 list 短暂为空——切回本页即自愈
+onActivated(fetchList)
 </script>

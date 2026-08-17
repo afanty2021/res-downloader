@@ -117,6 +117,15 @@
 > 本软件仅供学习与研究用途，禁止用于任何商业或违法用途。  
 如因此产生的任何法律责任，概与作者无关！
 
+## 🛠️ 从源码构建
+
+- 环境要求：Go ≥ 1.24、Node.js、Wails CLI（`go install github.com/wailsapp/wails/v2/cmd/wails@latest`）
+- 已知问题：Wails CLI v2.12.0 在 Go 1.24 下执行 `wails build` 会因上游 x/tools 与 UTType framework 两个问题失败（升级 Wails v2.13+ 可解）。临时绕过——直接编译：
+
+```bash
+go build -tags "desktop,production" -ldflags "-extldflags '-framework UniformTypeIdentifiers'"
+```
+
 ## 开源声明
 
 - [anacrolix/torrent](https://github.com/anacrolix/torrent)（MPL-2.0）—— 磁力链接下载核心

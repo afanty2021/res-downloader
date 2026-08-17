@@ -308,7 +308,7 @@ func (m *TorrentManager) addNoLock(uri, filePath string) (string, error) {
 	}
 
 	opts := torrent.AddTorrentOpts{ // 该结构体无 Trackers/DisplayName 字段
-		InfoHash: infoHash, // metainfo.Hash 是 infohash.T 的类型别名，直接赋
+		InfoHash: infoHash, // metainfo.Hash 是 infohash.T 的类型别名，直接赋值
 		Storage:  st,
 	}
 	if infoBytes != nil {
