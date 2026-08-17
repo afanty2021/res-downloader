@@ -58,6 +58,38 @@ func TestParseTrackerList(t *testing.T) {
 	}
 }
 
+// TestTorrentProxied 回归九评 F-B：代理判定必须单一来源——解析失败的代理串曾导致
+// "客户端直连 + DHT 开 + UDP tracker 却按代理模式被过滤"的矛盾态（filter 键只看非空、
+// NoDHT 键只看解析成功）。torrentProxied 是唯一判定，add/restore/ensureClient 三处同据它。
+func TestTorrentProxied(t *testing.T) {
+	old := globalConfig
+	defer func() { globalConfig = old }()
+
+	globalConfig = &Config{}
+	if _, ok := torrentProxied(); ok {
+		t.Fatal("未配置代理时应为非代理态")
+	}
+
+	globalConfig.UpstreamProxy = "http://127.0.0.1:8899"
+	u, ok := torrentProxied()
+	if !ok || u == nil || u.Host != "127.0.0.1:8899" {
+		t.Fatalf("合法代理应解析成功, got u=%v ok=%v", u, ok)
+	}
+
+	// 带空格的代理串 url.Parse 报错：必须与 NoDHT 同判为非代理态（直连时 DHT 开、
+	// UDP tracker 不过滤才是自洽行为）
+	globalConfig.UpstreamProxy = "http://a b:8899"
+	if _, ok := torrentProxied(); ok {
+		t.Fatal("解析失败的代理串必须判为非代理态（与 NoDHT 同键）")
+	}
+
+	// 无 scheme 垃圾串以 opaque 形式解析成功：按代理处理（fail-closed，不泄露直连流量）
+	globalConfig.UpstreamProxy = "myproxy:8080"
+	if _, ok := torrentProxied(); !ok {
+		t.Fatal("opaque 解析成功的代理串应按代理处理（fail-closed）")
+	}
+}
+
 func TestTorrentStateRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	st := torrentState{

@@ -58,6 +58,23 @@ func parseTrackerList(text string) [][]string {
 	return out
 }
 
+// torrentProxied 是"HTTP 代理是否生效"的唯一判定：UpstreamProxy 非空且 url.Parse 成功。
+// ensureClient 的 HTTPProxy/NoDHT 与 filterUDPTrackers 的过滤键必须同据此函数——此前
+// filter 键只看"非空"、NoDHT 只看"解析成功"，代理解析失败时出现"直连 + DHT 开 +
+// UDP tracker 却被过滤"的矛盾态：用户以为走了代理，实际全部流量直连。
+// 注意 url.Parse 对无 scheme 的垃圾串（如 "myproxy:8080"）会以 opaque 形式解析成功，
+// 仍按代理处理（HTTPProxy 指向坏代理 → announce 失败，fail-closed，隐私安全方向）
+func torrentProxied() (*url.URL, bool) {
+	if globalConfig.UpstreamProxy == "" {
+		return nil, false
+	}
+	u, err := url.Parse(globalConfig.UpstreamProxy)
+	if err != nil {
+		return nil, false
+	}
+	return u, true
+}
+
 // filterUDPTrackers 在配置 HTTP 代理时剔除 UDP tracker：UDP announce 不走代理，会泄露
 // 真实 IP（与 ensureClient 禁 DHT 同因；局限：peer 间直连仍不经代理）。tier 内逐条过滤，
 // 混合 tier（如 .torrent 的 announce-list [udp://a, http://b]）保留非 UDP 部分
@@ -185,17 +202,16 @@ func (m *TorrentManager) ensureClient() error {
 	// 在进程 CWD 落一个 .torrent.db；每个 AddTorrentOpt 均显式传 Storage，兜底存储不会真正使用，
 	// 此处只为把该文件挪进下载目录（add 调用本函数前已校验 SaveDirectory 非空）
 	cfg.DataDir = globalConfig.SaveDirectory
-	if globalConfig.UpstreamProxy != "" {
-		u, err := url.Parse(globalConfig.UpstreamProxy)
-		if err != nil {
-			// 解析失败不致命：降级直连并留日志（原先静默忽略，用户无从得知代理未生效）
-			globalLogger.Esg(err, "解析 UpstreamProxy 失败，磁力客户端将直连")
-		} else {
-			cfg.HTTPProxy = http.ProxyURL(u) // 函数类型，不能直接赋 *url.URL
-			// DHT 走 UDP，不经 HTTP 代理，会泄露真实 IP，配置代理时禁用；UDP tracker 同理，
-			// 在 add/restore 的 tracker 合并处过滤 udp:// 条目（局限：peer 间直连仍不经代理）
-			cfg.NoDHT = true
-		}
+	if u, ok := torrentProxied(); ok {
+		cfg.HTTPProxy = http.ProxyURL(u) // 函数类型，不能直接赋 *url.URL
+		// DHT 走 UDP，不经 HTTP 代理，会泄露真实 IP，配置代理时禁用；UDP tracker 同理，
+		// 在 add/restore 的 tracker 合并处过滤 udp:// 条目（局限：peer 间直连仍不经代理）
+		cfg.NoDHT = true
+	} else if globalConfig.UpstreamProxy != "" {
+		// 解析失败不致命：降级直连并留日志（原先静默忽略，用户无从得知代理未生效）；
+		// 此刻 DHT 保持开启、UDP tracker 也不再过滤——与直连的实际行为一致
+		_, err := url.Parse(globalConfig.UpstreamProxy)
+		globalLogger.Esg(err, "解析 UpstreamProxy 失败，磁力客户端将直连")
 	}
 	cl, err := torrent.NewClient(cfg)
 	if err != nil {
@@ -339,7 +355,8 @@ func (m *TorrentManager) addNoLock(uri, filePath string) (string, error) {
 
 	// tracker：add 后、等 GotInfo 前立即加——元数据阶段就要靠 tracker 找 peer（BEP 9）
 	allTrackers := append(sourceTrackers, parseTrackerList(globalConfig.TorrentTrackers)...)
-	allTrackers = filterUDPTrackers(allTrackers, globalConfig.UpstreamProxy != "")
+	_, proxied := torrentProxied() // 与 ensureClient 的 NoDHT 同键（防解析失败时的矛盾态）
+	allTrackers = filterUDPTrackers(allTrackers, proxied)
 	if len(allTrackers) > 0 {
 		t.AddTrackers(allTrackers)
 	}
@@ -865,7 +882,8 @@ func (m *TorrentManager) restore() {
 			})
 			trackers := parseTrackerList(globalConfig.TorrentTrackers)
 			trackers = append(trackers, [][]string(mi.AnnounceList)...) // .torrent 自带 tracker 是磁力路径拿不到的新来源
-			trackers = filterUDPTrackers(trackers, globalConfig.UpstreamProxy != "")
+			_, proxied := torrentProxied()                             // 与 ensureClient 的 NoDHT 同键（防解析失败时的矛盾态）
+			trackers = filterUDPTrackers(trackers, proxied)
 			if len(trackers) > 0 {
 				t.AddTrackers(trackers)
 			}
